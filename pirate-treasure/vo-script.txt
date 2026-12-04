@@ -1,0 +1,10 @@
+01|N|Once upon a tide, on a tiny island far from anywhere...
+02|N|a little rowboat came splashing ashore. Inside sat Captain Barnacle, the boldest pirate never to find any treasure.
+03|P|Arr! This be the island! The map says the gold be buried... ten paces from the tallest palm.
+04|N|So he marched to the tallest palm, turned around, and counted ten great big paces.
+05|P|Eight... nine... ten! X marks the spot!
+06|N|He dug, and he dug, and he dug some more. The sun crept across the sky, and even a curious crab came over to watch.
+07|P|Hang on... what's this?
+08|N|A real treasure chest! And inside...
+09|P|Gold! Heaps and heaps of glorious gold!
+10|N|And so, Captain Barnacle finally had a treasure to call his own. Well... him, and one very lucky crab.

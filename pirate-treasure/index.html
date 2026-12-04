@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Captain Barnacle and the Buried Gold</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  canvas{position:fixed;inset:0;margin:auto;display:block;width:min(100vw,177.78vh);height:min(56.25vw,100vh)}
+  #ui{position:fixed;top:14px;right:14px;display:flex;gap:8px;z-index:2}
+  button{font:inherit;border:0;border-radius:999px;padding:8px 16px;background:rgba(255,255,255,.88);color:#3a2310;cursor:pointer;font-weight:600}
+  button:hover{background:#fff}
+  button:disabled{opacity:.6;cursor:wait}
+  #start{position:fixed;inset:0;display:grid;place-items:center;background:rgba(20,10,0,.35);z-index:3}
+  #start button{font-size:20px;padding:14px 30px;box-shadow:0 6px 24px rgba(0,0,0,.3)}
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="ui"><button id="mute">Sound: on</button><button id="replay">Replay</button></div>
+<div id="start"><button id="play" disabled>Loading voiceover...</button></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// Everything is a pure function of the timeline time t, so the same code
+// plays live in the browser and renders frame-perfect for the MP4 export.
+const W = 1280, H = 720, DURATION = 76, FPS = 30;
+
+// Voiceover clips (vo/NN.wav, made with Kokoro from vo-script.txt: kokoro_say.py --script vo-script.txt af_heart am_santa vo). Start times are in seconds.
+const VO = [
+  { id: '01', at: 0.6,  who: 'N', text: 'Once upon a tide, on a tiny island far from anywhere...' },
+  { id: '02', at: 5.6,  who: 'N', text: 'a little rowboat came splashing ashore. Inside sat Captain Barnacle, the boldest pirate never to find any treasure.' },
+  { id: '03', at: 16.3, who: 'P', text: 'Arr! This be the island! The map says the gold be buried... ten paces from the tallest palm.' },
+  { id: '04', at: 24.6, who: 'N', text: 'So he marched to the tallest palm, turned around, and counted ten great big paces.' },
+  { id: '05', at: 31.7, who: 'P', text: 'Eight... nine... ten! X marks the spot!' },
+  { id: '06', at: 37.5, who: 'N', text: 'He dug, and he dug, and he dug some more. The sun crept across the sky, and even a curious crab came over to watch.' },
+  { id: '07', at: 48.9, who: 'P', text: "Hang on... what's this?" },
+  { id: '08', at: 52.8, who: 'N', text: 'A real treasure chest! And inside...' },
+  { id: '09', at: 56.5, who: 'P', text: 'Gold! Heaps and heaps of glorious gold!' },
+  { id: '10', at: 62.5, who: 'N', text: 'And so, Captain Barnacle finally had a treasure to call his own. Well... him, and one very lucky crab.' },
+];
+
+// ---------- helpers ----------
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const smooth = (a, b, x) => { const u = clamp01((x - a) / (b - a)); return u * u * (3 - 2 * u); };
+const frac = x => x - Math.floor(x);
+const hash = (x, y, z) => frac(Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453);
+let seed = 11;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, flatShading: true, roughness: 0.85, ...o });
+function keysAt(t, ks) { // eased interpolation through [time, value] keys
+  if (t <= ks[0][0]) return ks[0][1];
+  for (let i = 0; i < ks.length - 1; i++) {
+    const [a, va] = ks[i], [b, vb] = ks[i + 1];
+    if (t < b) return va + (vb - va) * smooth(a, b, t);
+  }
+  return ks[ks.length - 1][1];
+}
+function colorAt(t, ks, out) { // same, for colors: ks = [[time, '#hex'], ...]
+  const cs = ks.map(([k, c]) => [k, new THREE.Color(c)]);
+  if (t <= cs[0][0]) return out.copy(cs[0][1]);
+  for (let i = 0; i < cs.length - 1; i++) {
+    if (t < cs[i + 1][0]) return out.copy(cs[i][1]).lerp(cs[i + 1][1], smooth(cs[i][0], cs[i + 1][0], t));
+  }
+  return out.copy(cs[cs.length - 1][1]);
+}
+function part(geo, m, x, y, z, parent) {
+  const o = new THREE.Mesh(geo, m);
+  o.position.set(x, y, z);
+  o.castShadow = true;
+  parent.add(o);
+  return o;
+}
+const v2 = (x, y) => new THREE.Vector2(x, y);
+const angleTo = (from, to) => Math.atan2(to.x - from.x, to.y - from.y);
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.autoClear = false;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#8fd3f4');
+scene.fog = new THREE.Fog('#8fd3f4', 45, 135);
+const camera = new THREE.PerspectiveCamera(42, W / H, 0.1, 400);
+
+const hemi = new THREE.HemisphereLight('#ffffff', '#c9a46a', 1.25);
+scene.add(hemi);
+const sunLight = new THREE.DirectionalLight('#fff0d0', 2.6);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+Object.assign(sunLight.shadow.camera, { left: -24, right: 24, top: 24, bottom: -24, near: 1, far: 90 });
+sunLight.shadow.camera.updateProjectionMatrix();
+scene.add(sunLight);
+const sunMat = new THREE.MeshBasicMaterial({ color: '#fff1a8', fog: false });
+const sun = new THREE.Mesh(new THREE.IcosahedronGeometry(5, 0), sunMat);
+scene.add(sun);
+
+// ---------- beach ----------
+const sandH = (x, z) => 0.07 * (z + 5) + 0.12 * Math.sin(x * 0.35) * Math.cos(z * 0.4);
+{
+  const g = new THREE.PlaneGeometry(140, 110, 90, 70);
+  g.rotateX(-Math.PI / 2);
+  g.translate(0, 0, 20);
+  const p = g.attributes.position, colors = [];
+  const wet = new THREE.Color('#c7a468'), dry = new THREE.Color('#f0d69e'), c = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i);
+    const y = sandH(x, z) + (hash(x, z, 1) - 0.5) * 0.07;
+    p.setY(i, y);
+    c.copy(wet).lerp(dry, smooth(0.0, 0.6, y)).offsetHSL(0, 0, (hash(z, x, 2) - 0.5) * 0.04);
+    colors.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  g.computeVertexNormals();
+  const sand = new THREE.Mesh(g, mat('#ffffff', { vertexColors: true, roughness: 1 }));
+  sand.receiveShadow = true;
+  scene.add(sand);
+}
+
+// ---------- ocean + foam ----------
+const oceanGeo = new THREE.PlaneGeometry(260, 155, 80, 40);
+oceanGeo.rotateX(-Math.PI / 2);
+oceanGeo.translate(0, 0, -72.5);
+const oceanBase = oceanGeo.attributes.position.array.slice();
+const oceanMat = mat('#1e9dd0', { roughness: 0.3, metalness: 0.1 });
+const ocean = new THREE.Mesh(oceanGeo, oceanMat);
+ocean.receiveShadow = true;
+scene.add(ocean);
+const foam = new THREE.Mesh(new THREE.PlaneGeometry(200, 0.7, 60, 1), new THREE.MeshStandardMaterial({ color: '#ffffff', transparent: true, opacity: 0.75 }));
+foam.rotation.x = -Math.PI / 2;
+scene.add(foam);
+const waveY = (x, z, t) => Math.sin(x * 0.22 + t * 1.3) * 0.09 + Math.cos(z * 0.35 + t * 1.0) * 0.08;
+function updateOcean(t) {
+  const p = oceanGeo.attributes.position.array;
+  for (let i = 0; i < p.length; i += 3) p[i + 1] = waveY(oceanBase[i], oceanBase[i + 2], t);
+  oceanGeo.attributes.position.needsUpdate = true;
+  oceanGeo.computeVertexNormals();
+  const surge = Math.sin(t * 0.9);
+  foam.position.set(0, 0.07 + surge * 0.03, -4.3 + surge * 0.45);
+  foam.material.opacity = 0.55 + 0.25 * Math.sin(t * 0.9 + 1.2);
+}
+
+// ---------- palms, rocks, clouds ----------
+const trunkMat = mat('#8b6a3e'), frondMat = mat('#3f9b3c'), frondMat2 = mat('#56b04a'), cocoMat = mat('#5a3a1c');
+const frondGeo = (() => {
+  const g = new THREE.BoxGeometry(0.55, 0.05, 2.4, 1, 1, 6);
+  g.translate(0, 0, 1.2);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const z = p.getZ(i);
+    p.setY(i, p.getY(i) - z * z * 0.13);
+    p.setX(i, p.getX(i) * (1 - z / 2.9));
+  }
+  g.computeVertexNormals();
+  return g;
+})();
+function palm(x, z, h, lean, size = 1) {
+  const tree = new THREE.Group();
+  const segs = 8;
+  let px = 0, py = 0;
+  for (let i = 0; i < segs; i++) {
+    const u = i / segs, len = h / segs;
+    const seg = part(new THREE.CylinderGeometry((0.2 - u * 0.07) * size, (0.24 - u * 0.07) * size, len * 1.05, 6), trunkMat, 0, 0, 0, tree);
+    const tilt = lean * (0.15 + u * 0.5);
+    seg.position.set(px + Math.sin(tilt) * len / 2, py + Math.cos(tilt) * len / 2, 0);
+    seg.rotation.z = -tilt;
+    px += Math.sin(tilt) * len; py += Math.cos(tilt) * len;
+  }
+  for (let i = 0; i < 8; i++) {
+    const f = part(frondGeo, i % 2 ? frondMat : frondMat2, px, py, 0, tree);
+    f.rotation.set(-0.15, (i / 8) * Math.PI * 2, 0, 'YXZ');
+    f.scale.setScalar(size);
+  }
+  for (let i = 0; i < 3; i++) part(new THREE.IcosahedronGeometry(0.16 * size, 0), cocoMat, px + Math.cos(i * 2.1) * 0.22, py - 0.2, Math.sin(i * 2.1) * 0.22, tree);
+  tree.position.set(x, sandH(x, z) - 0.05, z);
+  tree.rotation.y = rand() * Math.PI * 2;
+  scene.add(tree);
+}
+palm(-12, 4, 6.5, 0.5); palm(-15, 9, 7.5, -0.4); palm(9, -0.5, 6.8, 0.6); palm(12.5, 5, 6, -0.5); palm(17, -2, 7, 0.3); palm(0.8, -4.6, 5.2, 0.5);
+const TP = v2(-4.5, -3.2); // the tallest palm
+palm(TP.x, TP.y, 10.5, 0.12, 1.25);
+const rockMat = mat('#8c8f93');
+[[6.5, -3, 1.0], [-12, -3.6, 1.3], [11, 2.5, 0.7], [-6, 6.5, 0.8], [15, 8, 1.1]].forEach(([x, z, s]) => {
+  const r = part(new THREE.IcosahedronGeometry(s, 0), rockMat, x, sandH(x, z) + s * 0.25, z, scene);
+  r.scale.y = 0.6; r.rotation.set(rand(), rand(), rand());
+  r.receiveShadow = true;
+});
+const cloudMat = mat('#ffffff', { roughness: 1, fog: false });
+[[-40, 24, -90], [-5, 28, -100], [30, 20, -85], [60, 26, -95]].forEach(([x, y, z]) => {
+  const c = new THREE.Group();
+  for (let i = 0; i < 6; i++) {
+    const p = new THREE.Mesh(new THREE.IcosahedronGeometry(2.5 + rand() * 2, 1), cloudMat);
+    p.position.set((rand() - 0.5) * 12, (rand() - 0.5) * 2, (rand() - 0.5) * 4);
+    c.add(p);
+  }
+  c.position.set(x, y, z);
+  scene.add(c);
+});
+
+// ---------- rowboat ----------
+const boat = new THREE.Group();
+const oars = [];
+{
+  const g = new THREE.BoxGeometry(1.4, 0.55, 3.2, 1, 1, 4);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const z = p.getZ(i), y = p.getY(i);
+    let s = 1;
+    if (z > 0.6) s *= 1 - (z - 0.6) / 1.6 * 0.8;
+    if (y < 0) s *= 0.7;
+    p.setX(i, p.getX(i) * s);
+  }
+  g.computeVertexNormals();
+  part(g, mat('#7a4a2a'), 0, 0, 0, boat);
+  part(new THREE.BoxGeometry(1.2, 0.05, 2.6), mat('#4e2e18'), 0, 0.26, -0.1, boat);
+  part(new THREE.BoxGeometry(1.25, 0.08, 0.35), mat('#9a6a40'), 0, 0.3, -0.5, boat);
+  const oarM = mat('#b08050');
+  [-1, 1].forEach(s => {
+    const pivot = new THREE.Group(); pivot.position.set(0.68 * s, 0.32, 0.1); boat.add(pivot);
+    const o = part(new THREE.CylinderGeometry(0.04, 0.04, 2.6, 5), oarM, 0.9 * s, 0, 0, pivot);
+    o.rotation.z = Math.PI / 2;
+    part(new THREE.BoxGeometry(0.5, 0.03, 0.22), oarM, 2.1 * s, 0, 0, pivot);
+    oars.push({ pivot, s });
+  });
+  scene.add(boat);
+}
+const BOAT_YAW = 0.5;
+const B1 = v2(-9, -4.3), B0 = B1.clone().addScaledVector(v2(Math.sin(BOAT_YAW), Math.cos(BOAT_YAW)), -12.5);
+
+// ---------- the pirate ----------
+const skin = mat('#e9b48a'), coatM = mat('#a3262a', { side: THREE.DoubleSide }), sleeve = mat('#a3262a'),
+  shirt = mat('#f1e7d0'), pants = mat('#34344e'), black = mat('#1d1d22'),
+  gold = mat('#f2bf22', { metalness: 0.6, roughness: 0.3, emissive: '#6b4a00', emissiveIntensity: 0.25 }), beardM = mat('#8b3a1a');
+const pirate = new THREE.Group();
+scene.add(pirate);
+const legs = [-1, 1].map(s => {
+  const g = new THREE.Group(); g.position.set(0.17 * s, 0.78, 0); pirate.add(g);
+  part(new THREE.CylinderGeometry(0.13, 0.12, 0.62, 6), pants, 0, -0.33, 0, g);
+  part(new THREE.BoxGeometry(0.24, 0.18, 0.38), black, 0, -0.69, 0.06, g);
+  return g;
+});
+const upper = new THREE.Group(); upper.position.y = 0.78; pirate.add(upper);
+part(new THREE.CylinderGeometry(0.34, 0.38, 0.9, 10), shirt, 0, 0.45, 0, upper);
+part(new THREE.CylinderGeometry(0.4, 0.46, 0.95, 10, 1, true, Math.PI * 0.18, Math.PI * 1.64), coatM, 0, 0.45, 0, upper);
+part(new THREE.CylinderGeometry(0.385, 0.39, 0.12, 10), black, 0, 0.1, 0, upper);
+part(new THREE.BoxGeometry(0.16, 0.13, 0.06), gold, 0, 0.1, 0.39, upper);
+const head = new THREE.Group(); head.position.y = 1.08; upper.add(head);
+part(new THREE.IcosahedronGeometry(0.3, 1), skin, 0, 0.12, 0, head);
+part(new THREE.ConeGeometry(0.24, 0.48, 7), beardM, 0, -0.1, 0.13, head).rotation.x = Math.PI;
+part(new THREE.BoxGeometry(0.32, 0.06, 0.08), beardM, 0, 0.04, 0.27, head);
+const mouth = part(new THREE.BoxGeometry(0.13, 0.07, 0.05), mat('#3a0d08'), 0, -0.03, 0.27, head);
+part(new THREE.IcosahedronGeometry(0.065, 0), skin, 0, 0.11, 0.3, head);
+part(new THREE.IcosahedronGeometry(0.045, 0), black, 0.11, 0.21, 0.26, head);
+part(new THREE.CylinderGeometry(0.085, 0.085, 0.03, 8), black, -0.11, 0.21, 0.27, head).rotation.x = Math.PI / 2;
+const strap = part(new THREE.TorusGeometry(0.305, 0.015, 4, 18), black, 0, 0.24, 0, head); strap.rotation.set(Math.PI / 2, 0.35, 0);
+part(new THREE.CylinderGeometry(0.64, 0.64, 0.03, 3), gold, 0, 0.35, 0, head);
+part(new THREE.CylinderGeometry(0.62, 0.62, 0.07, 3), black, 0, 0.38, 0, head);
+part(new THREE.CylinderGeometry(0.26, 0.31, 0.32, 8), black, 0, 0.55, 0, head);
+part(new THREE.IcosahedronGeometry(0.075, 0), shirt, 0, 0.56, 0.29, head);
+const arms = [-1, 1].map(s => { // arms[0] = pirate's right, arms[1] = left
+  const g = new THREE.Group(); g.position.set(0.47 * s, 0.82, 0); upper.add(g);
+  part(new THREE.CylinderGeometry(0.11, 0.13, 0.62, 6), sleeve, 0, -0.3, 0, g);
+  part(new THREE.IcosahedronGeometry(0.11, 0), skin, 0, -0.66, 0, g);
+  return g;
+});
+const mapTex = (() => {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 186;
+  const x = c.getContext('2d');
+  x.fillStyle = '#ead6a6'; x.fillRect(0, 0, 256, 186);
+  x.strokeStyle = '#9a7845'; x.lineWidth = 6; x.strokeRect(3, 3, 250, 180);
+  x.fillStyle = '#c9b07a'; x.beginPath(); x.ellipse(128, 95, 90, 60, 0.2, 0, Math.PI * 2); x.fill();
+  x.setLineDash([8, 8]); x.strokeStyle = '#7a4a2a'; x.lineWidth = 4;
+  x.beginPath(); x.moveTo(50, 140); x.bezierCurveTo(90, 60, 140, 150, 180, 80); x.stroke();
+  x.setLineDash([]); x.strokeStyle = '#b3261e'; x.lineWidth = 9;
+  x.beginPath(); x.moveTo(168, 68); x.lineTo(192, 92); x.moveTo(192, 68); x.lineTo(168, 92); x.stroke();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const map = part(new THREE.PlaneGeometry(0.55, 0.4), new THREE.MeshStandardMaterial({ map: mapTex, side: THREE.DoubleSide, roughness: 1 }), 0.05, -0.72, 0.14, arms[1]);
+const handCoin = part(new THREE.CylinderGeometry(0.1, 0.1, 0.025, 10), gold, 0, -0.76, 0.08, arms[0]);
+handCoin.rotation.x = Math.PI / 2;
+function makeShovel() {
+  const g = new THREE.Group();
+  part(new THREE.CylinderGeometry(0.035, 0.035, 1.35, 5), mat('#9b6b3a'), 0, -0.45, 0, g);
+  part(new THREE.BoxGeometry(0.24, 0.06, 0.06), mat('#9b6b3a'), 0, 0.2, 0, g);
+  part(new THREE.BoxGeometry(0.28, 0.36, 0.035), mat('#9aa3a8', { metalness: 0.6, roughness: 0.4 }), 0, -1.28, 0, g);
+  return g;
+}
+const backShovel = makeShovel(); backShovel.position.set(0.22, 0.25, -0.44); backShovel.rotation.set(0, 0, Math.PI - 0.55); upper.add(backShovel);
+const handShovel = makeShovel(); handShovel.position.set(0, -0.62, 0.05); handShovel.rotation.x = 0.35; arms[0].add(handShovel);
+const groundShovel = makeShovel(); scene.add(groundShovel);
+
+// ---------- story geometry: palm -> ten paces -> X ----------
+const P0 = v2(-7.0, -1.5);                       // where he hops out of the boat
+const XS = v2(2.5, 2.5);                         // the X
+const dir = XS.clone().sub(TP).normalize();      // pacing direction
+const side = v2(-dir.y, dir.x);
+const A = TP.clone().addScaledVector(dir, 0.75); // starts pacing here, back to the palm
+const STOP = XS.clone().addScaledVector(dir, -1.05);
+const BACK = XS.clone().addScaledVector(dir, -1.55);
+const SIT = XS.clone().addScaledVector(side, 1.15).addScaledVector(dir, -0.25);
+const H_TALK = 0.55, H_WALK = angleTo(P0, A), H_DIR = angleTo(v2(0, 0), dir);
+const XY = sandH(XS.x, XS.y);
+const STEP = A.distanceTo(STOP) / 10;
+const PACE0 = 28.4, PACE = 0.46;
+
+groundShovel.position.set(XS.x - dir.x * 1.0 - side.x * 0.6, XY + 0.08, XS.y - dir.y * 1.0 - side.y * 0.6);
+groundShovel.rotation.set(-Math.PI / 2, angleTo(v2(0, 0), side.clone().negate()), 0, 'YXZ');
+
+const xMark = new THREE.Group();
+[1, -1].forEach(s => { const b = part(new THREE.BoxGeometry(1.1, 0.04, 0.17), mat('#b3261e'), 0, 0, 0, xMark); b.rotation.y = s * Math.PI / 4; });
+xMark.position.set(XS.x, XY + 0.04, XS.y);
+scene.add(xMark);
+const hole = new THREE.Mesh(new THREE.CircleGeometry(0.62, 9), mat('#5b4426'));
+hole.rotation.x = -Math.PI / 2; hole.position.set(XS.x, XY + 0.05, XS.y);
+scene.add(hole);
+const mound = part(new THREE.ConeGeometry(0.7, 0.5, 7), mat('#e3c68c'), XS.x - side.x * 1.15, XY + 0.25, XS.y - side.y * 1.15, scene);
+mound.receiveShadow = true;
+
+const chest = new THREE.Group();
+const wood = mat('#6b3e1e'), band = mat('#d4a017', { metalness: 0.7, roughness: 0.3 });
+part(new THREE.BoxGeometry(1.1, 0.6, 0.7), wood, 0, 0, 0, chest);
+[-0.4, 0.4].forEach(x => part(new THREE.BoxGeometry(0.08, 0.62, 0.72), band, x, 0, 0, chest));
+part(new THREE.BoxGeometry(0.16, 0.2, 0.06), band, 0, 0.14, 0.37, chest);
+for (let i = 0; i < 9; i++) part(new THREE.IcosahedronGeometry(0.17, 0), gold, (rand() - 0.5) * 0.8, 0.3 + rand() * 0.05, (rand() - 0.5) * 0.45, chest);
+const lidPivot = new THREE.Group(); lidPivot.position.set(0, 0.3, -0.35); chest.add(lidPivot);
+const lid = part(new THREE.CylinderGeometry(0.35, 0.35, 1.1, 8, 1, false, 0, Math.PI), wood, 0, 0, 0.35, lidPivot);
+lid.rotation.z = Math.PI / 2;
+[-0.4, 0.4].forEach(x => { const b = part(new THREE.CylinderGeometry(0.365, 0.365, 0.08, 8, 1, false, 0, Math.PI), band, x, 0, 0.35, lidPivot); b.rotation.z = Math.PI / 2; });
+chest.rotation.y = H_DIR + Math.PI;
+scene.add(chest);
+const goldLight = new THREE.PointLight('#ffc94a', 0, 8, 1.5);
+scene.add(goldLight);
+const rays = new THREE.Mesh(new THREE.ConeGeometry(1.0, 4, 10, 1, true),
+  new THREE.MeshBasicMaterial({ color: '#ffe27a', transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+rays.rotation.x = Math.PI;
+scene.add(rays);
+
+const OPEN0 = 55.3, BURST = 55.9;
+const dummy = new THREE.Object3D();
+const COINS = 80;
+const coins = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.09, 0.09, 0.025, 10), gold, COINS);
+coins.castShadow = true;
+const coinData = Array.from({ length: COINS }, () => ({
+  t0: BURST + rand() * 1.6, vx: (rand() - 0.5) * 3.2, vy: 4 + rand() * 3, vz: (rand() - 0.5) * 3.2, spin: 6 + rand() * 10,
+}));
+scene.add(coins);
+const SPARK = 36;
+const sparks = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.06), new THREE.MeshBasicMaterial({ color: '#fff4b0' }), SPARK);
+const sparkData = Array.from({ length: SPARK }, () => ({ a: rand() * Math.PI * 2, r: 0.3 + rand() * 1.1, sp: 0.2 + rand() * 0.4, off: rand() }));
+scene.add(sparks);
+const DIRT = 40;
+const dirt = new THREE.InstancedMesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), mat('#b08850'), DIRT);
+const dirtData = Array.from({ length: DIRT }, () => ({ dx: (rand() - 0.5) * 0.6, dz: (rand() - 0.5) * 0.6, h: 0.8 + rand() * 0.8, d: rand() * 0.25 }));
+scene.add(dirt);
+
+// the crab, who ends up with a coin of its own
+const crab = new THREE.Group();
+const crabM = mat('#d9452b');
+part(new THREE.IcosahedronGeometry(0.25, 0), crabM, 0, 0.12, 0, crab).scale.set(1, 0.5, 0.8);
+[-1, 1].forEach(s => {
+  part(new THREE.IcosahedronGeometry(0.11, 0), crabM, 0.3 * s, 0.12, 0.18, crab);
+  part(new THREE.IcosahedronGeometry(0.04, 0), black, 0.08 * s, 0.3, 0.15, crab);
+});
+const crabCoin = part(new THREE.CylinderGeometry(0.13, 0.13, 0.03, 10), gold, 0, 0.27, -0.03, crab);
+crabCoin.rotation.x = -0.4;
+scene.add(crab);
+const crabWander = t => v2(5.6 + Math.sin(t * 0.9) * 1.6, 5.2);
+const CRAB_WATCH = XS.clone().addScaledVector(dir, 1.6).addScaledVector(side, 0.4);
+const CRAB_END = SIT.clone().addScaledVector(side, 0.9).addScaledVector(dir, -0.5);
+
+// ---------- captions: title cards + subtitles, drawn into the canvas ----------
+const capCanvas = document.createElement('canvas'); capCanvas.width = W; capCanvas.height = H;
+const cctx = capCanvas.getContext('2d');
+const capTex = new THREE.CanvasTexture(capCanvas); capTex.colorSpace = THREE.SRGBColorSpace;
+const hud = new THREE.Scene();
+hud.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: capTex, transparent: true, depthTest: false })));
+const hudCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+function wrap(text, maxW) {
+  const words = text.split(' '), lines = [];
+  let line = '';
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (cctx.measureText(test).width > maxW && line) { lines.push(line); line = w; } else line = test;
+  }
+  lines.push(line);
+  return lines;
+}
+function titleCard(title, sub, alpha) {
+  if (alpha <= 0) return;
+  cctx.globalAlpha = alpha;
+  cctx.font = 'italic bold 96px Georgia, serif';
+  cctx.lineWidth = 12; cctx.strokeStyle = 'rgba(70,30,5,.9)'; cctx.fillStyle = '#ffd34d';
+  cctx.strokeText(title, W / 2, H * 0.4); cctx.fillText(title, W / 2, H * 0.4);
+  if (sub) {
+    cctx.font = 'italic bold 52px Georgia, serif'; cctx.lineWidth = 8; cctx.fillStyle = '#fff8e6';
+    cctx.strokeText(sub, W / 2, H * 0.52); cctx.fillText(sub, W / 2, H * 0.52);
+  }
+}
+let voDur = VO.map(() => 4);
+function drawCaptions(t) {
+  cctx.clearRect(0, 0, W, H);
+  cctx.textAlign = 'center'; cctx.lineJoin = 'round';
+  titleCard('Captain Barnacle', 'and the Buried Gold', smooth(0.2, 0.8, t) * (1 - smooth(4.6, 5.3, t)));
+  titleCard('The End', '', smooth(71.6, 72.4, t));
+  VO.forEach((v, i) => {
+    const end = v.at + voDur[i] - 0.35;
+    const a = smooth(v.at - 0.1, v.at + 0.15, t) * (1 - smooth(end - 0.1, end + 0.2, t));
+    if (a <= 0) return;
+    cctx.globalAlpha = a;
+    cctx.font = 'bold 34px Georgia, serif';
+    const lines = wrap(v.text, 1040);
+    const lh = 44, bh = lines.length * lh + 28;
+    const bw = Math.max(...lines.map(l => cctx.measureText(l).width)) + 70;
+    cctx.fillStyle = 'rgba(35,18,5,.62)';
+    cctx.beginPath(); cctx.roundRect(W / 2 - bw / 2, H - 40 - bh, bw, bh, 26); cctx.fill();
+    cctx.fillStyle = v.who === 'P' ? '#ffd34d' : '#fff6df';
+    lines.forEach((l, k) => cctx.fillText(l, W / 2, H - 40 - bh + 14 + lh * (k + 0.75)));
+  });
+  cctx.globalAlpha = 1;
+  capTex.needsUpdate = true;
+}
+
+// ---------- camera path ----------
+const camKeys = [
+  { t: 0,    p: [16, 12, 26],     l: [-3, 1, -5] },
+  { t: 5.5,  p: [3, 5.5, 9],      l: [-12, 0.6, -13] },
+  { t: 13.5, p: [-2.6, 3.2, 4.2], l: [-9, 0.8, -5] },
+  { t: 16,   p: [-3.2, 3.0, 5.6], l: [-7.0, 1.4, -1.7] },
+  { t: 24,   p: [-2.8, 2.9, 5.8], l: [-6.6, 1.4, -1.6] },
+  { t: 27.5, p: [-0.5, 3.6, 6.2], l: [-4.2, 2.6, -2.8] },
+  { t: 30.5, p: [4.8, 4.0, 8.6],  l: [-0.6, 1.0, 0.2] },
+  { t: 33.5, p: [4.6, 4.2, 9.2],  l: [1.9, 1.1, 2.0] },
+  { t: 37.5, p: [-1.8, 4.0, 9.2], l: [2.1, 1.1, 2.3] },
+  { t: 44,   p: [7.0, 3.4, 8.5],  l: [2.6, 0.9, 2.6] },
+  { t: 48,   p: [5.8, 3.0, 7.6],  l: [2.3, 1.1, 2.3] },
+  { t: 52,   p: [6.8, 2.9, 8.0],  l: [2.3, 1.0, 2.3] },
+  { t: 55.5, p: [3.4, 2.1, 7.2],  l: [2.0, 1.2, 2.2] },
+  { t: 61,   p: [5.5, 2.8, 9.0],  l: [2.4, 1.2, 2.2] },
+  { t: 69,   p: [4.2, 2.2, 9.6],  l: [2.4, 0.9, 2.8] },
+  { t: 76,   p: [6.5, 6.5, 19],   l: [1.5, 2.5, -4] },
+].map(k => ({ t: k.t, p: new THREE.Vector3(...k.p), l: new THREE.Vector3(...k.l) }));
+const look = new THREE.Vector3();
+function updateCamera(t) {
+  let i = 0;
+  while (i < camKeys.length - 2 && t >= camKeys[i + 1].t) i++;
+  const a = camKeys[i], b = camKeys[i + 1], u = smooth(a.t, b.t, t);
+  camera.position.lerpVectors(a.p, b.p, u);
+  look.lerpVectors(a.l, b.l, u);
+  camera.lookAt(look);
+}
+
+// ---------- time of day: noon -> golden afternoon -> sunset ----------
+const tmpC = new THREE.Color();
+const SKY_KEYS = [[0, '#8fd3f4'], [38, '#8fd3f4'], [48, '#c9d9c8'], [58, '#f3c48c'], [66, '#f59a6e'], [76, '#e07a6a']];
+const OCEAN_KEYS = [[0, '#1e9dd0'], [38, '#1e9dd0'], [52, '#2f86b0'], [66, '#4b6f9c'], [76, '#4a5f8f']];
+const LIGHT_KEYS = [[0, '#fff0d0'], [38, '#fff0d0'], [52, '#ffd59a'], [66, '#ff9e6a']];
+const SUNC_KEYS = [[0, '#fff1a8'], [40, '#fff1a8'], [56, '#ffd27a'], [66, '#ff9a55']];
+const CLOUD_KEYS = [[0, '#ffffff'], [40, '#ffffff'], [60, '#ffe0c0'], [70, '#ffb7a0']];
+function updateSky(t) {
+  colorAt(t, SKY_KEYS, scene.background); scene.fog.color.copy(scene.background);
+  colorAt(t, OCEAN_KEYS, oceanMat.color);
+  colorAt(t, LIGHT_KEYS, sunLight.color);
+  colorAt(t, SUNC_KEYS, sunMat.color);
+  colorAt(t, CLOUD_KEYS, cloudMat.color);
+  hemi.groundColor.copy(colorAt(t, [[0, '#c9a46a'], [50, '#c9a46a'], [66, '#b4785a']], tmpC));
+  hemi.intensity = keysAt(t, [[0, 1.25], [40, 1.25], [66, 0.95]]);
+  sunLight.intensity = keysAt(t, [[0, 2.6], [40, 2.6], [66, 1.9]]);
+  const sy = keysAt(t, [[0, 26], [40, 26], [66, 9], [76, 4]]);
+  sunLight.position.set(keysAt(t, [[0, -14], [40, -14], [66, -4]]), sy, keysAt(t, [[0, 18], [40, 18], [66, -12]]));
+  sun.position.set(keysAt(t, [[0, 38], [40, 38], [66, 8]]), keysAt(t, [[0, 30], [40, 30], [66, 7], [76, 3.5]]), -110);
+}
+
+// ---------- pirate choreography ----------
+const rightArmKeys = [[0, -0.3], [15, -0.3], [16.2, 0], [33.2, 0], [33.6, -1.0], [36.4, -1.0], [36.9, -0.5], [47.8, -0.5], [48.3, -0.2],
+  [56, -0.2], [56.4, -2.9], [60.6, -2.9], [61.3, -0.2], [62.6, -0.95], [76, -0.95]];
+const leftArmKeys = [[0, -0.3], [15, -0.3], [16.2, -0.4], [16.8, -1.25], [24.4, -1.25], [24.9, -0.75], [33.0, -0.75], [33.4, -0.3], [36.6, -0.3],
+  [37, -0.75], [47.8, -0.75], [48.3, -0.2], [56, -0.2], [56.4, -2.9], [60.6, -2.9], [61.3, -0.2], [62.6, 0.45], [76, 0.45]];
+const headKeys = [[0, 0], [16.4, 0.05], [16.9, 0.35], [19, 0.35], [19.6, 0], [21.5, 0], [22, 0.3], [24.4, 0.3], [24.9, 0.05], [26.4, 0.05], [27, -0.45],
+  [27.6, -0.45], [28.2, 0.05], [33, 0.05], [33.4, 0.45], [36.6, 0.45], [37, 0.3], [47.8, 0.3], [48.3, 0.5], [50, 0.5], [50.6, 0.15], [55.3, 0.25],
+  [56.2, -0.25], [60.6, -0.25], [61.3, 0.1], [62.6, 0.35], [66, 0.35], [67, -0.05], [76, -0.05]];
+const talking = t => VO.some((v, i) => v.who === 'P' && t > v.at && t < v.at + voDur[i] - 0.45);
+const tmp3 = new THREE.Vector3();
+
+function placePirate(t) {
+  let pos, hd, y, sit = 0, legSwing = 0, bob = 0, walkPhase = 0;
+  const seat = (() => { boat.updateMatrixWorld(); return boat.localToWorld(tmp3.set(0, -0.36, -0.5)).clone(); })();
+  if (t < 15) {                                   // rowing in the boat
+    pos = v2(seat.x, seat.z); y = seat.y; hd = BOAT_YAW; sit = 1;
+  } else if (t < 16.2) {                          // hop out onto the sand
+    const u = smooth(15, 16.2, t);
+    pos = v2(seat.x, seat.z).lerp(P0, u);
+    y = THREE.MathUtils.lerp(seat.y, sandH(P0.x, P0.y), u) + Math.sin(u * Math.PI) * 0.6;
+    hd = THREE.MathUtils.lerp(BOAT_YAW, H_TALK, u); sit = 1 - u;
+  } else if (t < 24.6) {                          // reads the map
+    pos = P0.clone(); hd = H_TALK;
+  } else if (t < 27.4) {                          // walks to the tallest palm
+    const u = smooth(24.6, 27.4, t);
+    pos = P0.clone().lerp(A, u);
+    hd = THREE.MathUtils.lerp(H_TALK, H_WALK, smooth(24.6, 25.1, t));
+    legSwing = 0.55 * smooth(24.6, 25, t) * (1 - smooth(27, 27.4, t)); walkPhase = t * 8;
+  } else if (t < PACE0) {                         // turns his back to the palm
+    pos = A.clone(); hd = THREE.MathUtils.lerp(H_WALK, H_DIR, smooth(27.6, 28.3, t));
+  } else if (t < PACE0 + PACE * 10) {             // ten great big paces
+    const n = (t - PACE0) / PACE, k = Math.floor(n), f = n - k;
+    pos = A.clone().addScaledVector(dir, STEP * (k + smooth(0, 1, f)));
+    hd = H_DIR; legSwing = 0.8; walkPhase = n * Math.PI; bob = Math.sin(f * Math.PI) * 0.12;
+  } else if (t < 50) {                            // at the X, digging
+    pos = STOP.clone(); hd = H_DIR;
+  } else if (t < 61.3) {                          // steps back, celebrates
+    pos = STOP.clone().lerp(BACK, smooth(50, 50.6, t)); hd = H_DIR;
+  } else {                                        // sits down by his treasure
+    const u = smooth(61.3, 62.6, t);
+    pos = BACK.clone().lerp(SIT, u);
+    const hSit = angleTo(SIT, v2(camKeys[14].p.x, camKeys[14].p.z));
+    hd = THREE.MathUtils.lerp(H_DIR, hSit, u); sit = smooth(61.9, 62.6, t);
+    legSwing = 0.45 * Math.sin(u * Math.PI); walkPhase = t * 8;
+  }
+  if (y === undefined) y = sandH(pos.x, pos.y);
+  const jump = t > 56.4 && t < 60.8 ? Math.abs(Math.sin((t - 56.4) * 5.5)) * 0.45 * (1 - smooth(60.2, 60.8, t)) : 0;
+  pirate.position.set(pos.x, y + bob + Math.abs(Math.sin(walkPhase)) * 0.07 * (legSwing > 0 && legSwing < 0.7 ? 1 : 0) + jump - (t > 61 ? 0.62 * sit : 0), pos.y);
+  pirate.rotation.y = hd;
+
+  const sitLeg = -1.45 * sit;
+  legs[0].rotation.x = sitLeg + Math.sin(walkPhase) * legSwing + jump * 0.6;
+  legs[1].rotation.x = sitLeg - Math.sin(walkPhase) * legSwing - jump * 0.6;
+  legs[0].rotation.z = -0.12 * sit; legs[1].rotation.z = 0.12 * sit;
+
+  // arms: base keys, rowing, walking swing, digging
+  const row = smooth(5.5, 6.2, t) * (1 - smooth(13, 13.6, t));
+  const rowPhase = (t - 5.5) * 3.2;
+  const rowPose = -1.15 + 0.5 * Math.sin(rowPhase);
+  const digAmt = smooth(36.9, 37.2, t) * (1 - smooth(47.7, 48, t));
+  const dig = Math.sin((t - 37) / 0.8 * Math.PI * 2);
+  const swing = Math.sin(walkPhase) * Math.min(legSwing, 0.55);
+  arms[0].rotation.x = THREE.MathUtils.lerp(keysAt(t, rightArmKeys), rowPose, row) - swing * 0.8 - digAmt * 0.45 * dig;
+  arms[1].rotation.x = THREE.MathUtils.lerp(keysAt(t, leftArmKeys), rowPose, row) + swing * 0.15 - digAmt * 0.3 * dig;
+  const up = t > 56 ? smooth(56, 56.4, t) * (1 - smooth(60.6, 61.3, t)) : 0;
+  arms[0].rotation.z = -0.12 - 0.25 * up - 0.15 * row;
+  arms[1].rotation.z = 0.12 + 0.25 * up + 0.15 * row;
+  upper.rotation.x = digAmt * (0.3 + 0.12 * dig) - 0.12 * (t > 61 ? sit : 0) + row * 0.15 * Math.sin(rowPhase);
+  head.rotation.x = keysAt(t, headKeys);
+  head.rotation.y = t > 56.6 && t < 60.4 ? Math.sin(t * 3) * 0.25 : 0;
+  mouth.scale.y = talking(t) ? 0.3 + Math.abs(Math.sin(t * 17)) * 1.7 : 0.3;
+
+  map.visible = t > 16.5 && t < 33.3;
+  backShovel.visible = t < 36.7;
+  handShovel.visible = t >= 36.7 && t < 50.2;
+  groundShovel.visible = t >= 50.2;
+  handCoin.visible = t > 62.3;
+
+  // oars sweep while rowing
+  oars.forEach(({ pivot, s }) => {
+    pivot.rotation.y = s * (0.15 + 0.45 * Math.sin(rowPhase) * row);
+    pivot.rotation.z = s * (-0.25 - 0.15 * Math.cos(rowPhase) * row);
+  });
+}
+
+// ---------- one frame at timeline time t ----------
+function renderAt(t) {
+  updateSky(t);
+  updateOcean(t);
+  updateCamera(t);
+
+  // boat glides in and beaches itself
+  const bu = smooth(5.5, 13.5, t);
+  const bp = B0.clone().lerp(B1, bu);
+  const beached = smooth(12.6, 13.5, t);
+  boat.position.set(bp.x, THREE.MathUtils.lerp(0.12 + waveY(bp.x, bp.y, t) * 0.8, 0.3, beached), bp.y);
+  boat.rotation.set(THREE.MathUtils.lerp(Math.sin(t * 1.4) * 0.05, 0.05, beached), BOAT_YAW, THREE.MathUtils.lerp(Math.sin(t * 1.1) * 0.05, 0.06, beached));
+
+  placePirate(t);
+
+  // the X appears, then gets dug away
+  xMark.scale.setScalar(smooth(33.0, 33.35, t) * (1 + 0.25 * Math.sin(clamp01((t - 33) / 0.5) * Math.PI)) * (1 - smooth(37.2, 38.6, t)) + 1e-4);
+  const holeAmt = smooth(37.2, 47.5, t);
+  const digAmt = smooth(36.9, 37.2, t) * (1 - smooth(47.7, 48, t));
+  hole.scale.setScalar(holeAmt + 1e-4);
+  mound.scale.set(0.4 + holeAmt * 0.6, holeAmt + 1e-4, 0.4 + holeAmt * 0.6);
+  mound.position.y = XY + holeAmt * 0.2;
+  const c = frac((t - 37) / 0.8);
+  dirtData.forEach((d, i) => {
+    const u = clamp01((c - 0.45 - d.d) / 0.4);
+    const p = v2(XS.x + d.dx, XS.y + d.dz).lerp(v2(mound.position.x + d.dx, mound.position.z + d.dz), u);
+    dummy.position.set(p.x, XY + 0.1 + Math.sin(u * Math.PI) * d.h, p.y);
+    dummy.rotation.set(u * 6, u * 4, 0);
+    dummy.scale.setScalar(digAmt * (u > 0 && u < 1 ? 1 : 0) + 1e-4);
+    dummy.updateMatrix(); dirt.setMatrixAt(i, dummy.matrix);
+  });
+  dirt.instanceMatrix.needsUpdate = true;
+
+  // chest rises and opens
+  const rise = smooth(50.4, 51.8, t);
+  chest.position.set(XS.x, XY - 0.75 + rise * 1.05, XS.y);
+  chest.rotation.z = Math.sin(t * 28) * 0.04 * (rise > 0 && rise < 1 ? 1 : 0);
+  const open = smooth(OPEN0, OPEN0 + 0.7, t);
+  lidPivot.rotation.x = -1.9 * open;
+  goldLight.position.set(XS.x, XY + 1.2, XS.y);
+  goldLight.intensity = open * (14 + Math.sin(t * 9) * 2);
+  rays.position.set(XS.x, XY + 2.4, XS.y);
+  rays.scale.set(1, open + 1e-4, 1);
+  rays.rotation.y = t * 0.6;
+  rays.material.opacity = open * 0.22;
+
+  const top = XY + 0.6, g = 9.8;
+  coinData.forEach((cd, i) => {
+    const dt = t - cd.t0;
+    if (dt < 0) dummy.scale.setScalar(1e-4);
+    else {
+      const land = (cd.vy + Math.sqrt(cd.vy * cd.vy + 2 * g * (top - XY - 0.02))) / g;
+      const te = Math.min(dt, land);
+      dummy.position.set(XS.x + cd.vx * te, top + cd.vy * te - 0.5 * g * te * te, XS.y + cd.vz * te);
+      if (dt < land) dummy.rotation.set(te * cd.spin, te * cd.spin * 0.7, 0);
+      else { dummy.position.y = sandH(dummy.position.x, dummy.position.z) + 0.03; dummy.rotation.set(0, i, 0); }
+      dummy.scale.setScalar(1);
+    }
+    dummy.updateMatrix(); coins.setMatrixAt(i, dummy.matrix);
+  });
+  coins.instanceMatrix.needsUpdate = true;
+  sparkData.forEach((s, i) => {
+    const f = frac(t * s.sp + s.off);
+    dummy.position.set(XS.x + Math.cos(s.a + t * 0.5) * s.r, XY + 0.6 + f * 2.2, XS.y + Math.sin(s.a + t * 0.5) * s.r);
+    dummy.rotation.set(t * 3, t * 2, 0);
+    dummy.scale.setScalar(open * Math.abs(Math.sin(t * 6 + i)) * Math.sin(f * Math.PI) * 1.6 + 1e-4);
+    dummy.updateMatrix(); sparks.setMatrixAt(i, dummy.matrix);
+  });
+  sparks.instanceMatrix.needsUpdate = true;
+
+  // crab: wanders, comes to watch the digging, ends up with a coin
+  let cp, cyaw = -0.4;
+  if (t < 40) cp = crabWander(t);
+  else if (t < 44) cp = crabWander(40).lerp(CRAB_WATCH, smooth(40, 44, t));
+  else if (t < 61) { cp = CRAB_WATCH.clone().addScaledVector(side, Math.sin(t * 1.3) * 0.15); cyaw = H_DIR + Math.PI; }
+  else { cp = CRAB_WATCH.clone().lerp(CRAB_END, smooth(61, 64.5, t)); cyaw = H_DIR + Math.PI * 0.6; }
+  crab.position.set(cp.x, sandH(cp.x, cp.y) + Math.abs(Math.sin(t * 14)) * 0.03, cp.y);
+  crab.rotation.y = cyaw + Math.sin(t * 7) * 0.08;
+  crabCoin.visible = t > 58.5;
+
+  drawCaptions(t);
+  renderer.clear();
+  renderer.render(scene, camera);
+  renderer.clearDepth();
+  renderer.render(hud, hudCam);
+}
+
+// ---------- soundtrack: voiceover + effects + music on one timeline ----------
+function buildSoundtrack(ctx, out, T0, voBufs) {
+  let s = 4242;
+  const r = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  const sr = ctx.sampleRate;
+  const nb = ctx.createBuffer(1, sr * 2, sr);
+  const nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = r() * 2 - 1;
+  const at = t => T0 + t;
+  const noiseBurst = (t, dur, type, freq, q, vol) => {
+    const src = ctx.createBufferSource(); src.buffer = nb;
+    const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, at(t));
+    g.gain.linearRampToValueAtTime(vol, at(t) + Math.min(0.02, dur * 0.2));
+    g.gain.exponentialRampToValueAtTime(0.0001, at(t) + dur);
+    src.connect(f).connect(g).connect(out);
+    src.start(at(t), r() * 1.5); src.stop(at(t) + dur + 0.05);
+  };
+  const tone = (t, freq, dur, type, vol, freqEnd) => {
+    const o = ctx.createOscillator(); o.type = type;
+    o.frequency.setValueAtTime(freq, at(t));
+    if (freqEnd) o.frequency.exponentialRampToValueAtTime(freqEnd, at(t) + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, at(t));
+    g.gain.linearRampToValueAtTime(vol, at(t) + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, at(t) + dur);
+    o.connect(g).connect(out); o.start(at(t)); o.stop(at(t) + dur + 0.05);
+  };
+  const note = (t, freq, dur, type, vol) => {
+    const o = ctx.createOscillator(); o.type = type; o.frequency.value = freq;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, at(t));
+    g.gain.linearRampToValueAtTime(vol, at(t) + 0.015);
+    g.gain.linearRampToValueAtTime(vol * 0.55, at(t) + dur * 0.8);
+    g.gain.linearRampToValueAtTime(0, at(t) + dur);
+    o.connect(g).connect(out); o.start(at(t)); o.stop(at(t) + dur + 0.02);
+  };
+
+  // voiceover
+  VO.forEach((v, i) => {
+    if (!voBufs[i]) return;
+    const src = ctx.createBufferSource(); src.buffer = voBufs[i];
+    const g = ctx.createGain(); g.gain.value = 1.15;
+    src.connect(g).connect(out); src.start(at(v.at));
+  });
+
+  // waves
+  const waves = ctx.createBufferSource(); waves.buffer = nb; waves.loop = true;
+  const wf = ctx.createBiquadFilter(); wf.type = 'lowpass'; wf.frequency.value = 520;
+  const wg = ctx.createGain(); wg.gain.setValueAtTime(0, at(0));
+  for (let t = 0; t <= DURATION; t += 0.2) {
+    const v = (0.075 + 0.05 * Math.sin(t * 0.9 + 1)) * smooth(0, 0.6, t) * (1 - smooth(DURATION - 1.5, DURATION, t));
+    wg.gain.linearRampToValueAtTime(v, at(t));
+  }
+  waves.connect(wf).connect(wg).connect(out);
+  waves.start(at(0)); waves.stop(at(DURATION));
+
+  // seagulls
+  [2.4, 20.5, 41, 67.5].forEach(t => { for (let k = 0; k < 3; k++) tone(t + k * 0.27, 1550 - k * 60, 0.22, 'triangle', 0.035, 900); });
+  // oars splashing, boat scraping onto the sand, hopping out
+  for (let t = 6.0; t < 13.2; t += (2 * Math.PI) / 3.2) noiseBurst(t, 0.4, 'bandpass', 900, 0.8, 0.2);
+  noiseBurst(12.8, 1.0, 'lowpass', 420, 0.8, 0.3);
+  noiseBurst(16.15, 0.15, 'lowpass', 300, 1, 0.45);
+  // map rustles
+  [16.6, 22.0, 33.3].forEach(t => noiseBurst(t, 0.35, 'highpass', 2500, 0.7, 0.09));
+  // footsteps, turning, ten heavy paces
+  for (let t = 24.8; t < 27.3; t += 0.39) noiseBurst(t, 0.12, 'lowpass', 380, 1, 0.35);
+  [27.7, 28.05].forEach(t => noiseBurst(t, 0.1, 'lowpass', 380, 1, 0.25));
+  for (let k = 0; k < 10; k++) noiseBurst(PACE0 + (k + 0.85) * PACE, 0.16, 'lowpass', 300, 1, 0.5);
+  // "X marks the spot" sting
+  tone(33.1, 587.33, 0.6, 'triangle', 0.14); tone(33.3, 880, 1.0, 'triangle', 0.14);
+  // digging
+  for (let t = 37.2; t < 47.6; t += 0.8) {
+    noiseBurst(t, 0.22, 'bandpass', 1100, 1.5, 0.32);
+    noiseBurst(t + 0.42, 0.3, 'highpass', 1800, 0.5, 0.09);
+  }
+  // CLUNK
+  tone(48.15, 95, 0.5, 'sine', 0.6, 55);
+  tone(48.15, 220, 0.18, 'triangle', 0.18, 180);
+  noiseBurst(48.15, 0.15, 'lowpass', 600, 1, 0.5);
+  // chest rising
+  noiseBurst(50.4, 1.5, 'lowpass', 160, 0.8, 0.35);
+  tone(50.4, 110, 1.9, 'triangle', 0.07, 330);
+  // creaky lid
+  tone(OPEN0, 170, 0.6, 'sawtooth', 0.045, 120);
+  tone(OPEN0 + 0.28, 150, 0.5, 'sawtooth', 0.035, 100);
+  // fanfare, coins, sparkles, happy hops
+  [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => note(BURST - 0.05 + i * 0.12, f, 0.45, 'triangle', 0.12));
+  [523.25, 659.25, 783.99, 1046.5].forEach(f => note(BURST + 0.45, f, 1.7, 'triangle', 0.06));
+  for (let i = 0; i < 60; i++) tone(BURST + r() * 1.8, 2600 + r() * 2600, 0.12 + r() * 0.1, 'sine', 0.04);
+  for (let i = 0; i < 30; i++) tone(BURST + 0.7 + r() * 1.4, 3000 + r() * 2000, 0.08, 'sine', 0.03);
+  for (let i = 0; i < 20; i++) tone(BURST + 0.1 + i * 0.08, 1800 + i * 90, 0.3, 'sine', 0.025);
+  for (let t = 56.4 + Math.PI / 5.5; t < 60.6; t += Math.PI / 5.5) noiseBurst(t, 0.12, 'lowpass', 300, 1, 0.25);
+  noiseBurst(62.5, 0.2, 'lowpass', 260, 1, 0.35); // sits down
+
+  // sea shanty (6/8, D minor), quiet under the narration
+  const mel = [[69,1],[74,2],[76,1],[77,2],[76,2],[74,1],[72,2],[69,1],[70,2],[69,1],[67,2],[65,1],[64,2],[65,1],[67,3],
+               [69,1],[74,2],[76,1],[77,2],[79,2],[77,1],[76,2],[72,1],[74,2],[69,1],[76,2],[73,1],[74,6]];
+  const bass = [[50,57],[48,55],[46,53],[45,52],[50,57],[48,55],[45,52],[50,50]];
+  const mtof = m => 440 * 2 ** ((m - 69) / 12);
+  const E = 0.2;
+  function tune(start, end, vol) {
+    let t = start, i = 0;
+    while (t < end - 0.05) {
+      const [m, len] = mel[i % mel.length];
+      note(t, mtof(m), Math.min(len * E, end - t) * 0.95, 'triangle', vol);
+      t += len * E; i++;
+    }
+    for (let b = 0, bt = start; bt < end - 0.05; b++, bt += 6 * E) {
+      const [r1, r2] = bass[b % bass.length];
+      note(bt, mtof(r1), 0.5, 'sine', vol * 1.6);
+      if (bt + 3 * E < end - 0.05) note(bt + 3 * E, mtof(r2), 0.5, 'sine', vol * 1.6);
+    }
+  }
+  tune(0.4, 47.2, 0.028);
+  tune(61.2, 71.2, 0.04);
+  [293.66, 369.99, 440, 587.33].forEach(f => note(71.6, f, 3.8, 'triangle', 0.05)); // final D major chord
+}
+
+// ---------- load the voiceover ----------
+const voBuffers = await Promise.all(VO.map(v =>
+  fetch(`vo/${v.id}.wav`).then(r => r.arrayBuffer()).then(b => new OfflineAudioContext(1, 1, 48000).decodeAudioData(b)).catch(() => null)));
+voDur = voBuffers.map((b, i) => (b ? b.duration : 4));
+const playBtn = document.getElementById('play');
+playBtn.disabled = false; playBtn.textContent = '▶ Play with sound';
+
+// ---------- live playback ----------
+let audio = null, muted = false, exporting = false;
+const liveStart = performance.now() / 1000;
+function startAudioRun() {
+  if (!audio) {
+    const ctx = new AudioContext();
+    const master = ctx.createGain(); master.gain.value = muted ? 0 : 1; master.connect(ctx.destination);
+    audio = { ctx, master };
+  }
+  audio.ctx.resume();
+  if (audio.run) audio.run.disconnect();
+  audio.run = audio.ctx.createGain(); audio.run.connect(audio.master);
+  audio.runStart = audio.ctx.currentTime + 0.1;
+  audio.scheduled = 1;
+  buildSoundtrack(audio.ctx, audio.run, audio.runStart, voBuffers);
+}
+function liveT() {
+  if (audio) {
+    const now = audio.ctx.currentTime;
+    if (now > audio.runStart + audio.scheduled * DURATION - 1.5) {
+      buildSoundtrack(audio.ctx, audio.run, audio.runStart + audio.scheduled * DURATION, voBuffers);
+      audio.scheduled++;
+    }
+    return Math.max(0, now - audio.runStart) % DURATION;
+  }
+  return (performance.now() / 1000 - liveStart) % DURATION;
+}
+playBtn.onclick = () => { startAudioRun(); document.getElementById('start').remove(); };
+document.getElementById('replay').onclick = () => startAudioRun();
+document.getElementById('mute').onclick = e => {
+  muted = !muted;
+  e.target.textContent = muted ? 'Sound: off' : 'Sound: on';
+  if (audio) audio.master.gain.setTargetAtTime(muted ? 0 : 1, audio.ctx.currentTime, 0.05);
+};
+renderer.setAnimationLoop(() => { if (!exporting) renderAt(liveT()); });
+
+// ---------- export (used with server.py + ffmpeg) ----------
+function encodeWav(buf) {
+  const ch = buf.numberOfChannels, len = buf.length, sr = buf.sampleRate;
+  const ab = new ArrayBuffer(44 + len * ch * 2), v = new DataView(ab);
+  const ws = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  ws(0, 'RIFF'); v.setUint32(4, 36 + len * ch * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, ch, true); v.setUint32(24, sr, true);
+  v.setUint32(28, sr * ch * 2, true); v.setUint16(32, ch * 2, true); v.setUint16(34, 16, true);
+  ws(36, 'data'); v.setUint32(40, len * ch * 2, true);
+  const data = [...Array(ch)].map((_, c) => buf.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) {
+    const x = Math.max(-1, Math.min(1, data[c][i]));
+    v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true); o += 2;
+  }
+  return new Blob([ab], { type: 'audio/wav' });
+}
+window.renderAt = t => { exporting = true; renderAt(t); };
+window.resumeLive = () => { exporting = false; };
+window.exportState = { done: false, frame: 0, total: 0, error: null };
+window.exportVideo = async (fps = FPS) => {
+  exporting = true;
+  const st = window.exportState;
+  Object.assign(st, { done: false, frame: 0, error: null });
+  try {
+    const total = Math.round(DURATION * fps); st.total = total;
+    for (let i = 0; i < total; i++) {
+      renderAt(i / fps);
+      const r = await fetch('/frame/' + i, { method: 'POST', body: renderer.domElement.toDataURL('image/jpeg', 0.93) });
+      if (!r.ok) throw new Error('frame upload failed: ' + r.status);
+      st.frame = i + 1;
+    }
+    const octx = new OfflineAudioContext(2, Math.round(48000 * DURATION), 48000);
+    buildSoundtrack(octx, octx.destination, 0, voBuffers);
+    const buf = await octx.startRendering();
+    const r = await fetch('/audio', { method: 'POST', body: encodeWav(buf) });
+    if (!r.ok) throw new Error('audio upload failed: ' + r.status);
+    st.done = true;
+  } catch (e) { st.error = String(e); }
+  exporting = false;
+};
+</script>
+</body>
+</html>

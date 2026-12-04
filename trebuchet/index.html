@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>How a Trebuchet Works (3D Animation)</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  canvas{position:fixed;inset:0;margin:auto;display:block;width:min(100vw,177.78vh);height:min(56.25vw,100vh)}
+  #ui{position:fixed;top:14px;right:14px;display:flex;gap:8px;z-index:2}
+  button{font:inherit;border:0;border-radius:999px;padding:8px 16px;background:rgba(255,255,255,.88);color:#222;cursor:pointer;font-weight:600}
+  button:disabled{opacity:.6;cursor:wait}
+  #start{position:fixed;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.35);z-index:3}
+  #start button{font-size:20px;padding:14px 30px}
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="ui"><button id="mute">Sound: on</button><button id="replay">Replay</button></div>
+<div id="start"><button id="play" disabled>Loading narration...</button></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// Every frame is a pure function of the timeline time t (seconds), so the page
+// plays live and also renders frame-perfect for the MP4 export.
+const W = 1920, H = 1080, DURATION = 156, FPS = 30;
+
+const VO = [
+  { id: '01', at: 0.8 },  { id: '02', at: 8.9 },   { id: '03', at: 13.9 },  { id: '04', at: 29.8 },
+  { id: '05', at: 44.3 }, { id: '06', at: 58.8 },  { id: '07', at: 72.3 },  { id: '08', at: 86.8 },
+  { id: '09', at: 98.6 }, { id: '10', at: 113.0 }, { id: '11', at: 126.4 }, { id: '12', at: 143.6 },
+];
+
+// ---------- helpers ----------
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const smooth = (a, b, x) => { const u = clamp((x - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
+const lerp = (a, b, u) => a + (b - a) * u;
+const frac = x => x - Math.floor(x);
+const hash = (x, y) => frac(Math.sin(x * 12.9898 + y * 78.233) * 43758.5453);
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, flatShading: true, roughness: 0.85, ...o });
+const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+
+// ---------- physics: arm + hinged counterweight + sling (tuned offline) ----------
+const AXH = 8.5, LS = 2, LL = 9, CW = 10000, MARM = 1500, SL = 5.5, MSTONE = 100, G = 9.81, REL_ANG = 42, HL = 3.2;
+const PHI0 = 240 * Math.PI / 180;
+const tip2 = a => [LL * Math.cos(a), AXH + LL * Math.sin(a)];
+const SIM = (() => {
+  const I = CW * LS * LS + MARM / 3 * (LL ** 3 + LS ** 3) / (LL + LS), dt = 1 / 4000, steps = 9 * 4000;
+  const phiA = [], wA = [], sx = [], sy = [];
+  let phi = PHI0, w = 0;
+  const t0 = tip2(phi);
+  let p = [t0[0] + Math.sqrt(SL * SL - (0.45 - t0[1]) ** 2), 0.45], pp = p.slice(), rel = null;
+  for (let i = 0; i <= steps; i++) {
+    if (i % 4 === 0) { phiA.push(phi); wA.push(w); sx.push(p[0]); sy.push(p[1]); }
+    const t = i * dt;
+    w += (CW * G * LS * Math.cos(phi) / I - (rel ? 0.9 * w : 0)) * dt;
+    phi += w * dt;
+    const [tx, ty] = tip2(phi);
+    let nx = 2 * p[0] - pp[0], ny = 2 * p[1] - pp[1] - G * dt * dt;
+    const dx = nx - tx, dy = ny - ty, d = Math.hypot(dx, dy);
+    if (d > SL) {
+      const cx = tx + dx / d * SL, cy = ty + dy / d * SL;
+      if (!rel) { // the stone pulls back on the arm through the sling
+        const Fx = -MSTONE * (cx - nx) / (dt * dt), Fy = -MSTONE * (cy - ny) / (dt * dt);
+        w += (tx * Fy - (ty - AXH) * Fx) / I * dt;
+      }
+      nx = cx; ny = cy;
+    }
+    if (ny < 0.45) ny = 0.45;
+    pp = p; p = [nx, ny];
+    if (!rel) {
+      const vx = (p[0] - pp[0]) / dt, vy = (p[1] - pp[1]) / dt, ang = Math.atan2(vy, vx) * 180 / Math.PI;
+      if (t > 0.3 && vx > 0 && vy > 0 && ang <= REL_ANG) rel = { t: t + dt, x: p[0], y: p[1], vx, vy, v: Math.hypot(vx, vy), phi };
+    }
+  }
+  return { phiA, wA, sx, sy, rel };
+})();
+const REL = SIM.rel;
+const Y_HIT = 6;
+const T_FLY = (REL.vy + Math.sqrt(REL.vy ** 2 + 2 * G * (REL.y - Y_HIT))) / G;
+const XW = REL.x + REL.vx * T_FLY;          // castle wall face
+const TH = REL.t + T_FLY;                   // throw time when the stone hits
+function simAt(tau) {
+  const f = Math.min(Math.max(tau, 0) * 1000, SIM.phiA.length - 1.001), i = Math.floor(f), u = f - i;
+  const L = a => a[i] + (a[i + 1] - a[i]) * u;
+  return { phi: L(SIM.phiA), w: L(SIM.wA), px: L(SIM.sx), py: L(SIM.sy) };
+}
+function stoneAt(tau) {
+  if (tau < REL.t) { const s = simAt(tau); return [s.px, s.py]; }
+  if (tau < TH) { const d = tau - REL.t; return [REL.x + REL.vx * d, REL.y + REL.vy * d - 0.5 * G * d * d]; }
+  const d = tau - TH;
+  return [XW - 0.3 - Math.min(d, 0.4) * 1.5, Math.max(0.3, Y_HIT - 0.5 * G * d * d)];
+}
+function counterweight(phi, tau, throwing) {
+  const pin = [-LS * Math.cos(phi), AXH - LS * Math.sin(phi)];
+  let alpha = 0;
+  if (throwing) { // hinged weight: falls nearly straight down while the pin swings round
+    const x0 = -LS * Math.cos(PHI0);
+    const xb = x0 * (1 - smooth(0, 1.7, tau));
+    alpha = Math.asin(clamp((xb - pin[0]) / HL, -0.95, 0.95));
+  }
+  return { pin, alpha, box: [pin[0] + HL * Math.sin(alpha), pin[1] - HL * Math.cos(alpha)] };
+}
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.autoClear = false;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const SKY = new THREE.Color('#b9d3e3');
+scene.background = SKY;
+scene.fog = new THREE.Fog(SKY, 140, 650);
+const camera = new THREE.PerspectiveCamera(40, W / H, 0.1, 2000);
+scene.add(new THREE.HemisphereLight('#f4f7ff', '#6b7a4a', 1.15));
+const sunLight = new THREE.DirectionalLight('#fff1d6', 2.6);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(4096, 4096);
+Object.assign(sunLight.shadow.camera, { left: -32, right: 32, top: 32, bottom: -32, near: 1, far: 160 });
+sunLight.shadow.camera.updateProjectionMatrix();
+scene.add(sunLight, sunLight.target);
+
+// ground: flat along the line of fire, rolling hills elsewhere
+const groundH = (x, z) => {
+  const away = smooth(28, 90, Math.abs(z)) * (1 - smooth(XW - 60, XW - 20, x) * smooth(-60, -20, -x + XW + 80));
+  return away * (5 * Math.sin(x * 0.02 + 1) * Math.cos(z * 0.025) + 3 * Math.sin(z * 0.05 + x * 0.01) + 4);
+};
+{
+  const g = new THREE.PlaneGeometry(1600, 900, 160, 90);
+  g.rotateX(-Math.PI / 2);
+  g.translate(140, 0, 0);
+  const p = g.attributes.position, colors = [], c = new THREE.Color();
+  const g1 = new THREE.Color('#7fa04a'), g2 = new THREE.Color('#5f8a3a'), dirt = new THREE.Color('#a08a5c');
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i);
+    p.setY(i, groundH(x, z) + (hash(x, z) - 0.5) * 0.25);
+    c.copy(g1).lerp(g2, hash(z, x));
+    if (Math.abs(z) < 6 && x > -12 && x < 12) c.lerp(dirt, 0.55);
+    colors.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  g.computeVertexNormals();
+  const ground = new THREE.Mesh(g, mat('#ffffff', { vertexColors: true, roughness: 1 }));
+  ground.receiveShadow = true;
+  scene.add(ground);
+}
+
+// ---------- the trebuchet ----------
+const wood = mat('#8a5a33'), woodDark = mat('#6b4426'), iron = mat('#4a4f55', { metalness: 0.5, roughness: 0.5 }),
+  rope = mat('#cdb88a'), leather = mat('#6e4024'), stoneM = mat('#9a978f');
+const treb = new THREE.Group(); scene.add(treb);
+function beam(a, b, w, h, m, parent = treb) {
+  const len = a.distanceTo(b);
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(len, h, w), m);
+  mesh.position.copy(a).add(b).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(V3(1, 0, 0), b.clone().sub(a).normalize());
+  mesh.castShadow = mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+for (const z of [-1.8, 1.8]) {
+  beam(V3(-6.5, 0.25, z), V3(6.5, 0.25, z), 0.5, 0.5, woodDark);
+  beam(V3(-4.8, 0.5, z), V3(0, AXH + 0.2, z), 0.4, 0.4, wood);
+  beam(V3(4.8, 0.5, z), V3(0, AXH + 0.2, z), 0.4, 0.4, wood);
+  beam(V3(0, 0.5, z), V3(0, AXH + 0.4, z), 0.45, 0.45, wood);
+  beam(V3(-2.6, 4.3, z), V3(2.6, 4.3, z), 0.3, 0.3, woodDark);
+  beam(V3(-6.2, 0.5, z), V3(-3.6, 2.4, z), 0.25, 0.25, woodDark);
+  beam(V3(6.2, 0.5, z), V3(3.6, 2.4, z), 0.25, 0.25, woodDark);
+}
+for (const x of [-6.2, 0, 6.2]) beam(V3(x, 0.25, -2.1), V3(x, 0.25, 2.1), 0.45, 0.45, woodDark);
+const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 4.4, 12), iron);
+axle.rotation.x = Math.PI / 2; axle.position.set(0, AXH, 0); axle.castShadow = true; treb.add(axle);
+// throwing arm (built along local +x)
+const arm = new THREE.Group(); arm.position.set(0, AXH, 0); treb.add(arm);
+{
+  const g = new THREE.BoxGeometry(LL + LS + 0.4, 0.5, 0.5);
+  g.translate((LL - LS) / 2, 0, 0);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) { const x = p.getX(i); const s = x > 0 ? 1 - (x / LL) * 0.5 : 1.25; p.setY(i, p.getY(i) * s); p.setZ(i, p.getZ(i) * s); }
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, wood); m.castShadow = true; arm.add(m);
+  for (const x of [-1.2, 1.5, 4.5]) { const b = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.62, 0.62), iron); b.position.x = x; arm.add(b); }
+  const prong = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.05, 0.55, 6), iron);
+  prong.position.set(LL + 0.3, 0.12, 0); prong.rotation.z = -Math.PI / 2 + 0.5; arm.add(prong);
+  const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 1.6, 8), iron);
+  pin.rotation.x = Math.PI / 2; pin.position.x = -LS; arm.add(pin);
+}
+// hinged counterweight box
+const cwGroup = new THREE.Group(); treb.add(cwGroup);
+{
+  for (const z of [-0.95, 0.95]) beam(V3(0, 0, z), V3(0, -HL + 0.9, z), 0.14, 0.14, iron, cwGroup);
+  const box = new THREE.Mesh(new THREE.BoxGeometry(2.4, 2.0, 2.6), woodDark);
+  box.position.y = -HL; box.castShadow = true; cwGroup.add(box);
+  for (const y of [-HL + 0.7, -HL - 0.7]) { const b = new THREE.Mesh(new THREE.BoxGeometry(2.46, 0.12, 2.66), iron); b.position.y = y; cwGroup.add(b); }
+  for (let i = 0; i < 9; i++) { const s = new THREE.Mesh(new THREE.IcosahedronGeometry(0.35 + rand() * 0.2, 0), stoneM); s.position.set((rand() - 0.5) * 1.8, -HL + 1.05, (rand() - 0.5) * 2); s.castShadow = true; cwGroup.add(s); }
+}
+// trough
+beam(V3(-5.2, 0.18, 0), V3(2.4, 0.18, 0), 1.0, 0.1, woodDark);
+for (const z of [-0.5, 0.5]) beam(V3(-5.2, 0.32, z), V3(2.4, 0.32, z), 0.1, 0.3, woodDark);
+// windlass
+const winch = new THREE.Group(); winch.position.set(-5.7, 1.15, 0); treb.add(winch);
+{
+  const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 3.0, 12), wood);
+  drum.rotation.x = Math.PI / 2; drum.castShadow = true; winch.add(drum);
+  for (const z of [-1.62, 1.62]) for (let k = 0; k < 4; k++) {
+    const s = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.2, 0.12), woodDark);
+    s.position.z = z; s.rotation.z = k * Math.PI / 4; winch.add(s);
+  }
+  for (const z of [-1.8, 1.8]) beam(V3(-5.7, 0.5, z), V3(-5.7, 1.15, z), 0.3, 0.3, woodDark);
+}
+// ropes and sling (unit cylinders stretched between points each frame)
+const ropeGeo = new THREE.CylinderGeometry(1, 1, 1, 6);
+function makeRope(r, m = rope) { const o = new THREE.Mesh(ropeGeo, m); o.scale.set(r, 1, r); o.castShadow = true; scene.add(o); return o; }
+function setRope(o, a, b) {
+  const d = b.clone().sub(a), len = d.length();
+  o.visible = len > 1e-3;
+  o.position.copy(a).add(b).multiplyScalar(0.5);
+  o.quaternion.setFromUnitVectors(V3(0, 1, 0), d.normalize());
+  o.scale.y = len;
+}
+const slingA = makeRope(0.035), slingB = makeRope(0.035), winchRope = makeRope(0.04);
+const pouch = new THREE.Mesh(new THREE.SphereGeometry(0.3, 8, 6, 0, Math.PI * 2, Math.PI * 0.45, Math.PI * 0.55), leather);
+pouch.material.side = THREE.DoubleSide; pouch.castShadow = true; scene.add(pouch);
+const loop = new THREE.Mesh(new THREE.TorusGeometry(0.12, 0.03, 6, 12), rope); scene.add(loop);
+const stone = new THREE.Mesh(new THREE.IcosahedronGeometry(0.21, 1), stoneM); stone.castShadow = true; scene.add(stone);
+const PILE = V3(-1.2, 0.3, 3.4);
+for (let i = 0; i < 7; i++) { const s = new THREE.Mesh(new THREE.IcosahedronGeometry(0.21, 1), stoneM); s.position.set(PILE.x + (rand() - 0.5) * 1.2, 0.22 + (i > 4 ? 0.3 : 0), PILE.z + (rand() - 0.5) * 0.8 + 0.6); s.castShadow = true; scene.add(s); }
+
+// ---------- motion trails (dots) ----------
+function makeTrail(color, n, size) {
+  const m = new THREE.InstancedMesh(new THREE.SphereGeometry(size, 8, 6), new THREE.MeshBasicMaterial({ color }), n);
+  scene.add(m); return m;
+}
+const TRAIL_N = 90, TRAIL_END = REL.t + 0.15;
+const tipTrail = makeTrail('#ffb020', TRAIL_N, 0.09), cwTrail = makeTrail('#39b6ff', TRAIL_N, 0.1), ghostTrail = makeTrail('#ffffff', TRAIL_N, 0.07);
+const trailPts = { tip: [], cw: [], ghost: [] };
+for (let i = 0; i < TRAIL_N; i++) {
+  const tau = (i / (TRAIL_N - 1)) * TRAIL_END, s = simAt(tau), c = counterweight(s.phi, tau, true);
+  const [tx, ty] = tip2(s.phi);
+  trailPts.tip.push([tau, V3(tx, ty, 0)]);
+  trailPts.cw.push([tau, V3(c.box[0], c.box[1], 0)]);
+  trailPts.ghost.push([tau, V3(-3.6 * Math.cos(s.phi), AXH - 3.6 * Math.sin(s.phi), 0)]);
+}
+const dummy = new THREE.Object3D();
+const FLIGHT_N = 140;
+const flightTrail = makeTrail('#ffd27a', FLIGHT_N, 0.07);
+trailPts.flight = Array.from({ length: FLIGHT_N }, (_, i) => { const tau = REL.t + (i / (FLIGHT_N - 1)) * (TH - REL.t); const [x, y] = stoneAt(tau); return [tau, V3(x, y, 0)]; });
+function showTrail(mesh, pts, tau, amt) {
+  pts.forEach(([pt, p], i) => {
+    dummy.position.copy(p);
+    dummy.scale.setScalar(amt > 0 && pt <= tau ? amt : 1e-4);
+    dummy.updateMatrix(); mesh.setMatrixAt(i, dummy.matrix);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- the castle ----------
+const castleStone = mat('#a9a69c'), castleDark = mat('#8e8b82'), roofM = mat('#5b3f33');
+const castle = new THREE.Group(); scene.add(castle);
+function block(x, y, z, sx, sy, sz, m = castleStone) { const b = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), m); b.position.set(x, y, z); b.castShadow = b.receiveShadow = true; castle.add(b); return b; }
+const WALL_T = 2, PATCH_Z = 4, PATCH_H = 9.6;
+block(XW + 1, 6, -13, WALL_T, 12, 18); block(XW + 1, 6, 13, WALL_T, 12, 18);
+block(XW + 1, (PATCH_H + 12) / 2, 0, WALL_T, 12 - PATCH_H, PATCH_Z * 2);
+for (let z = -21; z <= 21; z += 2) block(XW + 1, 12.5, z, WALL_T, 1, 1);
+for (const z of [-24, 24]) {
+  const t = new THREE.Mesh(new THREE.CylinderGeometry(4, 4.4, 18, 10), castleDark); t.position.set(XW + 1, 9, z); t.castShadow = true; castle.add(t);
+  const r = new THREE.Mesh(new THREE.ConeGeometry(4.8, 6, 10), roofM); r.position.set(XW + 1, 21, z); castle.add(r);
+}
+block(XW + 16, 11, 0, 14, 22, 16, castleDark);
+const keepRoof = new THREE.Mesh(new THREE.ConeGeometry(11, 8, 4), roofM); keepRoof.position.set(XW + 16, 26, 0); keepRoof.rotation.y = Math.PI / 4; castle.add(keepRoof);
+const flag = new THREE.Group(); flag.position.set(XW + 9, 22, 0); castle.add(flag);
+{
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 6, 6), woodDark); pole.position.y = 3; flag.add(pole);
+  const cloth = new THREE.Mesh(new THREE.PlaneGeometry(3.4, 2.2, 6, 2), new THREE.MeshStandardMaterial({ color: '#ffffff', side: THREE.DoubleSide }));
+  cloth.position.set(0, 4.7, 1.75); cloth.rotation.y = Math.PI / 2; flag.add(cloth);
+}
+// breakable patch of wall
+const BLOCKS = [];
+const blockGeo = new THREE.BoxGeometry(WALL_T, 0.78, 0.78);
+for (let r = 0; r < 12; r++) for (let k = 0; k < 10; k++) {
+  const y = 0.4 + r * 0.8, z = -3.6 + k * 0.8;
+  const m = new THREE.Mesh(blockGeo, (r + k) % 3 ? castleStone : castleDark);
+  m.castShadow = m.receiveShadow = true; scene.add(m);
+  const d = Math.hypot(y - Y_HIT, z);
+  const flies = d < 2.4;
+  const back = rand() < 0.3;
+  BLOCKS.push({ m, y, z, flies, vx: back ? -(2 + rand() * 3) : 3 + rand() * 7, vy: 1 + rand() * 5, vz: z * 1.6 + (rand() - 0.5) * 2,
+    sx: rand() * 8, sy: rand() * 8, delay: d * 0.02 });
+}
+const DUST_N = 40;
+const dust = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshStandardMaterial({ color: '#cfc6b0', transparent: true, opacity: 0.45, depthWrite: false }), DUST_N);
+const dustData = Array.from({ length: DUST_N }, () => ({ dx: (rand() - 0.5) * 2, dy: rand(), dz: (rand() - 0.5) * 2, s: 0.6 + rand() * 1.4 }));
+scene.add(dust);
+function updateWall(dt) {
+  BLOCKS.forEach(b => {
+    let x = XW + 1, y = b.y, z = b.z, rx = 0, ry = 0;
+    const e = dt - b.delay;
+    if (b.flies && e > 0) {
+      const tl = (b.vy + Math.sqrt(b.vy * b.vy + 2 * G * (b.y - 0.4))) / G, te = Math.min(e, tl);
+      x += b.vx * te; y = b.y + b.vy * te - 0.5 * G * te * te; z += b.vz * te;
+      rx = b.sx * te; ry = b.sy * te;
+      if (e >= tl) { y = 0.4; rx = Math.round(rx / (Math.PI / 2)) * Math.PI / 2; ry = Math.round(ry / (Math.PI / 2)) * Math.PI / 2; }
+    }
+    b.m.position.set(x, y, z); b.m.rotation.set(rx, ry, 0);
+  });
+  dustData.forEach((d, i) => {
+    const a = dt > 0 ? clamp(dt / 2.5, 0, 1) : 0;
+    dummy.position.set(XW + d.dx * (1 + a * 4), Y_HIT + d.dy * a * 4 - a * 2, d.dz * (1 + a * 5));
+    dummy.scale.setScalar(dt > 0 ? d.s * 0.6 * (0.4 + a * 2.2) * (1 - smooth(2.0, 4.5, dt)) + 1e-4 : 1e-4);
+    dummy.rotation.set(0, 0, 0); dummy.updateMatrix(); dust.setMatrixAt(i, dummy.matrix);
+  });
+  dust.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- scenery: trees and a camp ----------
+const treeM = mat('#3f6b35'), treeM2 = mat('#4d7d3b'), trunkM = mat('#6b4a2e');
+for (let i = 0; i < 160; i++) {
+  const x = -150 + rand() * 520, z = (rand() < 0.5 ? -1 : 1) * (40 + rand() * 160);
+  if (x > XW - 30 && x < XW + 50 && Math.abs(z) < 60) continue;
+  const s = 1.5 + rand() * 2;
+  const tr = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * s, 0.25 * s, 1.2 * s, 5), trunkM);
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(1.3 * s, 3.6 * s, 7), rand() < 0.5 ? treeM : treeM2);
+  const y = groundH(x, z);
+  tr.position.set(x, y + 0.6 * s, z); cone.position.set(x, y + 2.8 * s, z);
+  cone.castShadow = true;
+  scene.add(tr, cone);
+}
+const tentM = mat('#d9cba3'), tentM2 = mat('#b5452f');
+[[-22, -14], [-28, -6], [-20, 14], [-30, 18]].forEach(([x, z], i) => {
+  const t = new THREE.Mesh(new THREE.ConeGeometry(2.6, 3.6, 6), i % 2 ? tentM2 : tentM);
+  t.position.set(x, 1.8, z); t.castShadow = true; scene.add(t);
+});
+
+// ---------- HUD: labels, readouts, title cards (drawn into the canvas) ----------
+const hudCanvas = document.createElement('canvas'); hudCanvas.width = W; hudCanvas.height = H;
+const ctx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas); hudTex.colorSpace = THREE.SRGBColorSpace;
+const hud = new THREE.Scene();
+hud.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false })));
+const hudCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const FONT = '"Segoe UI", system-ui, sans-serif';
+const AMBER = '#ffb020', BLUE = '#39b6ff';
+function toScreen(v) { const p = v.clone().project(camera); return [(p.x + 1) / 2 * W, (1 - p.y) / 2 * H, p.z < 1]; }
+function pill(x, y, text, a, opts = {}) {
+  const size = opts.size || 34;
+  ctx.font = `600 ${size}px ${FONT}`;
+  const w = ctx.measureText(text).width + size * 1.1, h = size * 1.7;
+  ctx.globalAlpha = a * 0.78; ctx.fillStyle = opts.bg || 'rgba(12,14,18,1)';
+  ctx.beginPath(); ctx.roundRect(x - (opts.align === 'left' ? 0 : w / 2), y - h / 2, w, h, h / 2); ctx.fill();
+  ctx.globalAlpha = a; ctx.fillStyle = opts.color || '#fff'; ctx.textAlign = opts.align === 'left' ? 'left' : 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, x + (opts.align === 'left' ? size * 0.55 : 0), y + 1);
+  ctx.globalAlpha = 1;
+}
+function label(worldPos, text, a, dx, dy, color = '#fff') {
+  if (a <= 0.001) return;
+  const [sx, sy, ok] = toScreen(worldPos);
+  if (!ok) return;
+  const lx = sx + dx, ly = sy + dy;
+  ctx.globalAlpha = a; ctx.strokeStyle = color; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(lx, ly); ctx.stroke();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(sx, sy, 7, 0, Math.PI * 2); ctx.fill();
+  pill(lx, ly, text, a, { color });
+}
+const win = (t, a, b, f = 0.35) => smooth(a, a + f, t) * (1 - smooth(b - f, b, t));
+function bigTitle(text, sub, a, y = H * 0.44) {
+  if (a <= 0) return;
+  ctx.globalAlpha = a; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `800 104px ${FONT}`; ctx.fillStyle = '#fff';
+  ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 30;
+  ctx.fillText(text, W / 2, y);
+  if (sub) { ctx.font = `700 40px ${FONT}`; ctx.fillStyle = AMBER; ctx.fillText(sub, W / 2, y + 90); }
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+function slowMoBadge(t, tau, a, rate) {
+  if (a <= 0) return;
+  pill(60, 70, rate ? `SLOW MOTION  ×${rate}` : 'TIME FROZEN', a, { align: 'left', color: AMBER, size: 30 });
+  ctx.globalAlpha = a; ctx.font = `700 64px ${FONT}`; ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = 16;
+  ctx.fillText(`${Math.max(0, tau).toFixed(2)} s`, 64, 150);
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+
+// ---------- timeline: machine state per moment ----------
+const T_TRIG = 60.3, R6 = 0.065, R7 = 0.055, R8 = 0.05;
+const TAU72 = (72 - T_TRIG) * R6, TAU865 = TAU72 + (86.5 - 72) * R7;
+const T_FREEZE = 86.5 + (REL.t - TAU865) / R8, T_UNFREEZE = T_FREEZE + 3.4;
+const T_REPLAY = 113.2, T_WARWOLF = 141.6, T_SLOWHIT = 143.6;
+function stateAt(t) {
+  if (t < 13.5) return { mode: 'throw', tau: t < 8.5 ? 0.9 + t * 0.18 : 0.9 + 8.5 * 0.18 + (t - 8.5) * 0.6, slow: t < 8.5 ? 0.18 : 0 };
+  if (t < 29.5) return { mode: 'rest' };
+  if (t < 44) return { mode: 'cock', c: smooth(31, 41.5, t) };
+  if (t < T_TRIG) return { mode: 'throw', tau: 0, load: smooth(45, 46.5, t) };
+  if (t < 72) return { mode: 'throw', tau: (t - T_TRIG) * R6, slow: R6 };
+  if (t < 86.5) return { mode: 'throw', tau: TAU72 + (t - 72) * R7, slow: R7 };
+  if (t < T_FREEZE) return { mode: 'throw', tau: TAU865 + (t - 86.5) * R8, slow: R8 };
+  if (t < T_UNFREEZE) return { mode: 'throw', tau: REL.t, frozen: true };
+  if (t < 98.2) return { mode: 'throw', tau: REL.t + (t - T_UNFREEZE) * 0.1, slow: 0.1 };
+  if (t < 112.6) return { mode: 'throw', tau: Math.max(0, t - 99.2) * 0.15, slow: t > 99.2 ? 0.15 : 0, hinge: true };
+  if (t < 126) return { mode: 'throw', tau: Math.max(0, t - T_REPLAY) };
+  if (t < 143.3) return { mode: 'throw', tau: Math.max(0, t - T_WARWOLF) };
+  return { mode: 'throw', tau: Math.max(TH - 0.6, TH - 0.6 + (t - T_SLOWHIT) * 0.25), slow: 0.25 };
+}
+
+const tmpTip = V3(), tmpPouch = V3();
+function poseMachine(st, t) {
+  let phi, tau = st.tau || 0, pouchP, stoneP, throwing = st.mode === 'throw';
+  if (st.mode === 'rest') phi = Math.PI / 2;
+  else if (st.mode === 'cock') phi = lerp(Math.PI / 2, PHI0, st.c);
+  else phi = simAt(tau).phi;
+  arm.rotation.z = phi;
+  const [tx, ty] = tip2(phi);
+  tmpTip.set(tx, ty, 0);
+  const cw = counterweight(phi, tau, throwing);
+  cwGroup.position.set(cw.pin[0], cw.pin[1], 0); cwGroup.rotation.z = cw.alpha;
+
+  if (throwing) { const s = simAt(tau); pouchP = V3(s.px, s.py, 0); }
+  else {
+    const c = st.mode === 'cock' ? st.c : 0;
+    const hang = V3(tx, Math.max(0.45, ty - SL), 0);
+    const s0 = simAt(0);
+    pouchP = hang.lerp(V3(s0.px, s0.py, 0), smooth(0.7, 1, c));
+  }
+  // stone: in the pile, being loaded, in the pouch, flying, or smashed
+  if (st.mode !== 'throw') stoneP = PILE.clone().add(V3(0, 0.1, 0));
+  else if (st.load !== undefined && st.load < 1) {
+    const u = st.load;
+    stoneP = PILE.clone().lerp(pouchP, u); stoneP.y += Math.sin(u * Math.PI) * 2.2;
+  } else { const [x, y] = stoneAt(tau); stoneP = V3(x, y, 0); }
+  stone.position.copy(stoneP);
+  stone.rotation.set(tau * 9, tau * 6, 0);
+
+  const released = throwing && tau >= REL.t;
+  pouch.position.copy(released ? pouchP : stoneP);
+  pouch.lookAt(tmpTip); pouch.rotateX(Math.PI / 2);
+  setRope(slingA, tmpTip.clone().add(V3(0, 0, 0.12)), pouch.position.clone().add(V3(0, 0, 0.18)));
+  if (!released) { setRope(slingB, tmpTip.clone().add(V3(0.15, 0, -0.12)), pouch.position.clone().add(V3(0, 0, -0.18))); loop.visible = true; loop.position.copy(tmpTip).add(V3(0.2, 0.1, -0.12)); }
+  else { const free = pouch.position.clone().lerp(tmpTip, 0.75); setRope(slingB, free, pouch.position.clone().add(V3(0, 0, -0.18))); loop.position.copy(free); }
+  loop.lookAt(camera.position);
+
+  // windlass rope while cocking / cocked
+  const winchOn = st.mode === 'cock' || (throwing && tau === 0 && t > 40 && t < T_TRIG + 0.1);
+  if (winchOn) setRope(winchRope, V3(-5.7, 1.55, 0), tmpTip); else winchRope.visible = false;
+  winch.rotation.z = st.mode === 'cock' ? -st.c * 22 : (t >= 41.5 && t < 60.3 ? -22 : 0);
+  return { phi, tau, cw, pouchP, stoneP };
+}
+
+// ---------- camera ----------
+const camPos = V3(), camLook = V3();
+const FL = [(tip2(REL.phi)[0] + REL.x) / 2 + 1, (tip2(REL.phi)[1] + REL.y) / 2 - 1.5]; // framing point for the release
+function camSeg(t, t0, t1, p0, p1, l0, l1) {
+  const u = smooth(t0, t1, t);
+  camPos.set(lerp(p0[0], p1[0], u), lerp(p0[1], p1[1], u), lerp(p0[2], p1[2], u));
+  camLook.set(lerp(l0[0], l1[0], u), lerp(l0[1], l1[1], u), lerp(l0[2], l1[2], u));
+}
+function updateCamera(t, ms) {
+  if (t < 8.5) camSeg(t, 0, 8.5, [16, 8, 33], [12, 9.5, 30], [-2, 10.5, 0], [0, 12, 0]);
+  else if (t < 13.5) camSeg(t, 8.5, 13.5, [-19, 6.5, 23], [-15, 5.5, 19], [1, 7, 0], [1, 6.5, 0]);
+  else if (t < 29.5) camSeg(t, 13.5, 29.5, [20, 9, 25], [9, 9.5, 29], [0, 8.5, 0], [0, 8.5, 0]);
+  else if (t < 44) camSeg(t, 29.5, 44, [-21, 7, 19], [-13, 5, 21], [-1, 7, 0], [-2, 4.5, 0]);
+  else if (t < 50.5) camSeg(t, 44, 50.5, [9, 4.5, 12], [6, 3.5, 10], [-1, 1, 0], [-1.5, 0.8, 0]);
+  else if (t < 58.5) camSeg(t, 50.5, 58.5, [-0.5, 2.6, 6.5], [-1.5, 2.2, 5.5], [-4, 0.9, 0], [-4.2, 0.8, 0]);
+  else if (t < 72) camSeg(t, 58.5, 72, [2, 8.5, 27], [1, 9, 26], [-1, 7.5, 0], [-1, 8, 0]);
+  else if (t < 86.5) camSeg(t, 72, 86.5, [1, 9, 26], [8, 11, 25], [-1, 8, 0], [-3, 11, 0]);
+  else if (t < T_FREEZE) camSeg(t, 86.5, T_FREEZE, [8, 11, 25], [FL[0] + Math.sin(0.5) * 21, FL[1] + 1, Math.cos(0.5) * 21], [-3, 11, 0], [FL[0], FL[1], 0]);
+  else if (t < T_UNFREEZE + 0.6) {
+    const u = smooth(T_FREEZE, T_UNFREEZE + 0.6, t), ang = lerp(0.5, -0.6, u), r = 21;
+    camPos.set(FL[0] + Math.sin(ang) * r, FL[1] + 1 + u * 1.5, Math.cos(ang) * r);
+    camLook.set(FL[0], FL[1], 0);
+  }
+  else if (t < 98.2) camSeg(t, T_UNFREEZE + 0.6, 98.2, [FL[0] + Math.sin(-0.6) * 21, FL[1] + 2.5, Math.cos(-0.6) * 21], [-12, 10, 26], [FL[0], FL[1], 0], [-1, 10, 0]);
+  else if (t < 112.6) camSeg(t, 98.2, 112.6, [2, 8, 27], [1, 8, 25], [0, 7, 0], [0, 6.5, 0]);
+  else if (t < 126) {
+    const tau = ms.tau, [sx, sy] = stoneAt(Math.max(tau, REL.t));
+    if (tau < REL.t + 0.3) camSeg(t, 112.6, T_REPLAY + REL.t + 0.3, [-18, 7, 34], [-16, 8, 33], [-1, 10, 0], [0, 11, 0]);
+    else if (tau < TH - 1.2) {
+      const u = smooth(REL.t + 0.3, REL.t + 0.9, tau);
+      camPos.set(lerp(-16, sx - 7, u), lerp(8, sy + 1.5, u), lerp(33, 9, u));
+      camLook.set(lerp(0, sx + 5, u), lerp(11, sy, u), 0);
+    } else { const [ax, ay] = stoneAt(TH - 1.2); camSeg(tau, TH - 1.2, TH + 1, [ax - 7, ay + 1.5, 9], [XW - 26, 9, 26], [ax + 5, ay, 0], [XW + 2, 6, 0]); }
+  }
+  else if (t < 135.5) camSeg(t, 126, 135.5, [-26, 9, -9], [-24, 8.5, 5], [40, 8, 0], [40, 8, 0]);
+  else if (t < 139) camSeg(t, 135.5, 139, [XW - 55, 14, 30], [XW - 48, 14, 26], [XW + 6, 14, 0], [XW + 6, 15, 0]);
+  else if (t < 143.3) camSeg(t, 139, 143.3, [-24, 9, 6], [-22, 9, 8], [30, 9, 0], [30, 10, 0]);
+  else camSeg(t, 143.3, 156, [XW - 15, 5, 15], [XW - 22, 7, 20], [XW + 1, 6, 0], [XW + 2, 7, 0]);
+  camera.position.copy(camPos); camera.lookAt(camLook); camera.updateMatrixWorld();
+  sunLight.target.position.copy(camLook);
+  sunLight.position.copy(camLook).add(V3(-30, 55, 32));
+}
+
+// ---------- one frame ----------
+function renderAt(t) {
+  const st = stateAt(t);
+  // camera depends on the stone in the flight scene, so pose first
+  const ms = poseMachine(st, t);
+  updateCamera(t, ms);
+  poseMachine(st, t); // re-pose so camera-facing parts face the new camera
+  updateWall(st.mode === 'throw' && (t >= 112.6 && t < 126 || t >= 143.3) ? ms.tau - TH : -1);
+  flag.scale.set(1, t > 136 && t < 143.3 ? smooth(136, 137.5, t) + 1e-4 : 1e-4, 1);
+
+  // trails
+  const trailOn = t > 61 && t < 98.2 ? win(t, 61, 98.2, 0.5) : 0;
+  showTrail(tipTrail, trailPts.tip, ms.tau, trailOn);
+  showTrail(cwTrail, trailPts.cw, ms.tau, trailOn || (t > 99 && t < 112.6 ? win(t, 99, 112.6, 0.5) : 0));
+  showTrail(ghostTrail, trailPts.ghost, ms.tau, t > 99 && t < 112.6 ? win(t, 99, 112.6, 0.5) : 0);
+  const flightOn = (t < 8.5) || (t > T_UNFREEZE && t < 98.2) || (t > 112.6 && t < 126) ? 1 : 0;
+  showTrail(flightTrail, trailPts.flight, ms.tau, flightOn);
+
+  // ---------- HUD ----------
+  ctx.clearRect(0, 0, W, H);
+  const tipW = tmpTip.clone(), axleW = V3(0, AXH, 2.3), cwW = V3(ms.cw.box[0], ms.cw.box[1], 1.3);
+  const armW = V3(Math.cos(ms.phi) * 5, AXH + Math.sin(ms.phi) * 5, 0.3);
+  const slingMid = tipW.clone().lerp(ms.pouchP, 0.5);
+  // overview labels
+  label(armW, 'Throwing arm', win(t, 17.4, 29.2), 120, -90);
+  label(axleW, 'Axle', win(t, 19.2, 29.2), 140, 30);
+  label(V3(2.4, 4.3, 1.9), 'Wooden frame', win(t, 21, 29.2), 220, 120);
+  label(cwW, 'Counterweight · 10 t', win(t, 23.6, 29.2), 240, 40, BLUE);
+  label(slingMid, 'Sling', win(t, 26.4, 29.2), -200, -40, AMBER);
+  label(stone.position, 'Stone · 100 kg', win(t, 33, 43.6), 180, -60);
+  // loading labels
+  label(ms.pouchP.clone().add(V3(0, 0.25, 0)), 'Leather pouch', win(t, 46.2, 58.2), 160, -110, AMBER);
+  label(V3(-2.2, 0.35, 0.5), 'Trough', win(t, 48.6, 58.2), 60, 140);
+  label(tipW.clone().add(V3(0, 0, 0.12)), 'Fixed end: tied to the arm', win(t, 51.6, 58.2), -260, -170);
+  label(tipW.clone().add(V3(0.25, 0.1, -0.12)), 'Loop on a metal prong', win(t, 54.2, 58.2), 260, -120, AMBER);
+  // speed readouts
+  const s = simAt(ms.tau);
+  const spA = win(t, 62.5, 72.2);
+  if (spA > 0) {
+    pill(W - 420, 90, `Arm tip  ${(Math.abs(s.w) * LL).toFixed(1)} m/s`, spA, { align: 'left', color: AMBER, size: 32 });
+    pill(W - 420, 160, `Weight   ${(Math.abs(s.w) * LS).toFixed(1)} m/s`, spA, { align: 'left', color: BLUE, size: 32 });
+    pill(W - 420, 230, '4.5 × faster', spA * smooth(65.5, 66.2, t), { align: 'left', size: 32 });
+  }
+  label(slingMid, 'The sling acts like a wrist', win(t, 77.8, 86.3), 160, -140, AMBER);
+  if (t > T_FREEZE - 0.05 && t < T_UNFREEZE + 0.4) {
+    const a = win(t, T_FREEZE - 0.05, T_UNFREEZE + 0.4, 0.2);
+    pill(W / 2, 120, 'RELEASE', a, { color: AMBER, size: 44 });
+    label(tipW, 'Loop slides off the prong', win(t, T_FREEZE + 0.3, T_UNFREEZE + 0.4), -280, -120, AMBER);
+    label(stone.position, `${REL.v.toFixed(0)} m/s`, win(t, T_FREEZE + 0.6, T_UNFREEZE + 0.4), 160, 90);
+  }
+  label(tipW, 'Prong angle sets the release', win(t, 93.5, 98), 200, 120, AMBER);
+  // hinge comparison
+  label(cwW, 'Hinged: falls almost straight down', win(t, 101, 112.3), 230, 90, BLUE);
+  const gIdx = Math.floor(TRAIL_N * 0.55);
+  label(trailPts.ghost[gIdx][1], 'Fixed weight: wide arc', win(t, 103.5, 112.3) * (ms.tau > trailPts.ghost[gIdx][0] ? 1 : 0), -300, 60);
+  // flight readouts
+  const flA = win(t, T_REPLAY + REL.t + 0.2, T_REPLAY + TH - 0.2);
+  if (flA > 0) {
+    pill(W - 430, 90, `${REL.v.toFixed(0)} m/s  ·  ${(REL.v * 3.6).toFixed(0)} km/h`, flA, { align: 'left', color: AMBER, size: 32 });
+    pill(W - 430, 160, `Distance  ${Math.max(0, stone.position.x).toFixed(0)} m`, flA, { align: 'left', size: 32 });
+  }
+  if (t > T_REPLAY + TH && t < 125.8) pill(W / 2, H - 120, `Impact at ${XW.toFixed(0)} m`, win(t, T_REPLAY + TH, 125.8), { color: AMBER, size: 38 });
+  // slow-motion badge + throw clock
+  if (st.frozen) slowMoBadge(t, ms.tau, 1, 0);
+  else if (st.slow) slowMoBadge(t, ms.tau, win(t, t < 9 ? 0.2 : t < 60 ? 0 : t < 99 ? 60.2 : t < 113 ? 99.2 : 143.4, t < 9 ? 8.4 : t < 99 ? 98.1 : t < 113 ? 112.5 : 151.2, 0.3), st.slow);
+  // title cards
+  bigTitle('HOW A TREBUCHET WORKS', '3D ANIMATION', win(t, 9.0, 13.3, 0.5));
+  if (t > 127 && t < 135.3) {
+    const a = win(t, 127.3, 135.3, 0.5);
+    ctx.globalAlpha = a * 0.75; ctx.fillStyle = '#000'; ctx.fillRect(0, H - 250, 880, 150); ctx.globalAlpha = a;
+    ctx.fillStyle = AMBER; ctx.fillRect(0, H - 250, 12, 150);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'; ctx.fillStyle = '#fff'; ctx.font = `800 64px ${FONT}`; ctx.fillText('WARWOLF', 50, H - 168);
+    ctx.font = `600 34px ${FONT}`; ctx.fillStyle = '#ddd'; ctx.fillText('Siege of Stirling Castle · 1304', 52, H - 122); ctx.globalAlpha = 1;
+  }
+  if (t > 151.4) {
+    const a = smooth(151.4, 152.4, t);
+    ctx.globalAlpha = a * 0.55; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
+    bigTitle('HOW A TREBUCHET WORKS', 'MORE 3D BREAKDOWNS OF HISTORY’S GREATEST MACHINES', a);
+  }
+  // dips to black between scenes, fade in/out
+  let black = 1 - smooth(0, 0.6, t) + smooth(DURATION - 1.2, DURATION - 0.1, t);
+  for (const c of [13.5, 98.2, 112.6, 126, 143.3]) black = Math.max(black, 1 - smooth(0, 0.3, Math.abs(t - c)));
+  if (black > 0) { ctx.globalAlpha = clamp(black, 0, 1); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+  hudTex.needsUpdate = true;
+
+  renderer.clear();
+  renderer.render(scene, camera);
+  renderer.clearDepth();
+  renderer.render(hud, hudCam);
+}
+
+// ---------- soundtrack ----------
+function buildSoundtrack(actx, out, T0, voBufs) {
+  let s = 99;
+  const r = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  const sr = actx.sampleRate;
+  const nb = actx.createBuffer(1, sr * 3, sr), nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = r() * 2 - 1;
+  const at = t => T0 + t;
+  const env = (g, t, a, peak, dur) => { g.gain.setValueAtTime(0, at(t)); g.gain.linearRampToValueAtTime(peak, at(t) + a); g.gain.exponentialRampToValueAtTime(0.0001, at(t) + dur); };
+  const noise = (t, dur, type, f0, f1, q, vol, attack = 0.01) => {
+    const src = actx.createBufferSource(); src.buffer = nb;
+    const f = actx.createBiquadFilter(); f.type = type; f.Q.value = q;
+    f.frequency.setValueAtTime(f0, at(t)); f.frequency.exponentialRampToValueAtTime(f1, at(t) + dur);
+    const g = actx.createGain(); env(g, t, attack, vol, dur);
+    src.connect(f).connect(g).connect(out); src.start(at(t), r() * 2); src.stop(at(t) + dur + 0.05);
+  };
+  const tone = (t, f0, dur, type, vol, f1, attack = 0.01) => {
+    const o = actx.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, at(t));
+    if (f1) o.frequency.exponentialRampToValueAtTime(f1, at(t) + dur);
+    const g = actx.createGain(); env(g, t, attack, vol, dur);
+    o.connect(g).connect(out); o.start(at(t)); o.stop(at(t) + dur + 0.05);
+  };
+  const boom = (t, vol, len = 1.6, pitch = 1) => {
+    tone(t, 70 * pitch, len, 'sine', vol, 32 * pitch);
+    noise(t, len * 1.2, 'lowpass', 900 * pitch, 120 * pitch, 0.7, vol * 0.8);
+    for (let k = 0; k < 14; k++) noise(t + 0.1 + r() * len * 1.4, 0.15 + r() * 0.3, 'bandpass', 500 + r() * 1500, 300, 1.2, vol * 0.25);
+  };
+  const whoosh = (t, dur, f0, f1, vol) => noise(t, dur, 'bandpass', f0, f1, 1.1, vol, dur * 0.6);
+
+  // narration
+  VO.forEach((v, i) => { if (!voBufs[i]) return; const src = actx.createBufferSource(); src.buffer = voBufs[i]; const g = actx.createGain(); g.gain.value = 1.2; src.connect(g).connect(out); src.start(at(v.at)); });
+
+  // wind bed
+  const wind = actx.createBufferSource(); wind.buffer = nb; wind.loop = true;
+  const wf = actx.createBiquadFilter(); wf.type = 'lowpass'; wf.frequency.value = 380;
+  const wg = actx.createGain(); wg.gain.setValueAtTime(0, at(0));
+  for (let t = 0; t <= DURATION; t += 0.5) wg.gain.linearRampToValueAtTime((0.05 + 0.025 * Math.sin(t * 0.37)) * smooth(0, 1, t) * (1 - smooth(DURATION - 2, DURATION, t)), at(t));
+  wind.connect(wf).connect(wg).connect(out); wind.start(at(0)); wind.stop(at(DURATION));
+  // birds in the calm scenes
+  [15, 21.5, 33, 47, 53, 128, 131].forEach(t => { for (let k = 0; k < 3; k++) tone(t + k * 0.13, 3200 + r() * 900, 0.09, 'sine', 0.018, 2400); });
+
+  // music: slow pad in D minor
+  const mtof = m => 440 * 2 ** ((m - 69) / 12);
+  const chords = [[50, 57, 62, 65], [46, 53, 58, 62], [53, 57, 60, 65], [48, 55, 60, 64]];
+  const pad = (t, f, dur, vol) => {
+    [0.997, 1.003].forEach(d => {
+      const o = actx.createOscillator(); o.type = 'triangle'; o.frequency.value = f * d;
+      const lp = actx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 900;
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0, at(t)); g.gain.linearRampToValueAtTime(vol, at(t) + 2.2);
+      g.gain.setValueAtTime(vol, at(t) + dur - 2); g.gain.linearRampToValueAtTime(0, at(t) + dur + 0.6);
+      o.connect(lp).connect(g).connect(out); o.start(at(t)); o.stop(at(t) + dur + 0.7);
+    });
+  };
+  for (let k = 0; k * 8 < DURATION - 2; k++) chords[k % 4].forEach(m => pad(k * 8, mtof(m), 8.4, 0.011));
+  tone(8.9, 55, 2.5, 'sine', 0.35, 40); // title hit
+
+  // cocking: ratchet clicks and creaks
+  for (let t = 31; t < 41.5; t += 0.14) noise(t, 0.04, 'highpass', 3000, 2500, 0.8, 0.12);
+  [32, 35.5, 39].forEach(t => tone(t, 95, 0.7, 'sawtooth', 0.025, 70, 0.1));
+  noise(46.5, 0.25, 'lowpass', 300, 120, 1, 0.35); // stone drops into the pouch
+  // hook throw (slow motion)
+  whoosh(1.5, 3.4, 180, 600, 0.22);
+  noise(0.9 + (REL.t - 0.9) / 0.18, 0.5, 'bandpass', 1400, 500, 1.5, 0.25);
+  // trigger, slow drop, whip
+  tone(T_TRIG, 160, 0.35, 'triangle', 0.25, 90); noise(T_TRIG, 0.25, 'lowpass', 700, 200, 1, 0.3);
+  tone(T_TRIG + 0.2, 80, 1.6, 'sawtooth', 0.03, 60, 0.3);
+  whoosh(63, 9, 90, 220, 0.12);
+  whoosh(76, 10.5, 140, 500, 0.16);
+  whoosh(T_FREEZE - 1.2, 1.25, 300, 1600, 0.2);
+  noise(T_FREEZE, 0.6, 'bandpass', 2400, 700, 1.5, 0.3); tone(T_FREEZE, 110, 2.5, 'sine', 0.2, 55);
+  // hinge replay (slow)
+  tone(99.2, 140, 0.3, 'triangle', 0.18, 90); whoosh(101, 10, 100, 300, 0.12);
+  // real-time throw + flight + impact
+  const throwRT = t0 => {
+    tone(t0, 170, 0.3, 'triangle', 0.25, 90); noise(t0, 0.2, 'lowpass', 800, 200, 1, 0.3);
+    whoosh(t0 + 0.4, REL.t - 0.3, 250, 1100, 0.3);
+    noise(t0 + REL.t, 0.25, 'highpass', 2500, 1500, 0.8, 0.25);
+  };
+  throwRT(T_REPLAY);
+  tone(T_REPLAY + REL.t + 0.3, 900, T_FLY - 0.5, 'sine', 0.02, 500, 0.8);
+  boom(T_REPLAY + TH, 0.55);
+  throwRT(T_WARWOLF);
+  // slow-motion impact at the end
+  boom(T_SLOWHIT + 0.6 / 0.25, 0.6, 3.5, 0.6);
+  [151.6].forEach(t => tone(t, 73.4, 4, 'sine', 0.25, 73.4, 0.5));
+}
+
+// ---------- load narration ----------
+const voBuffers = await Promise.all(VO.map(v =>
+  fetch(`vo/${v.id}.mp3`).then(r => r.arrayBuffer()).then(b => new OfflineAudioContext(1, 1, 48000).decodeAudioData(b)).catch(() => null)));
+const playBtn = document.getElementById('play');
+playBtn.disabled = false; playBtn.textContent = '▶ Play with sound';
+
+// ---------- live playback ----------
+let audio = null, muted = false, exporting = false;
+const liveStart = performance.now() / 1000;
+function startAudioRun() {
+  if (!audio) {
+    const actx = new AudioContext();
+    const master = actx.createGain(); master.gain.value = muted ? 0 : 1; master.connect(actx.destination);
+    audio = { actx, master };
+  }
+  audio.actx.resume();
+  if (audio.run) audio.run.disconnect();
+  audio.run = audio.actx.createGain(); audio.run.connect(audio.master);
+  audio.runStart = audio.actx.currentTime + 0.1;
+  buildSoundtrack(audio.actx, audio.run, audio.runStart, voBuffers);
+}
+function liveT() {
+  if (audio) return Math.min(DURATION - 0.01, Math.max(0, audio.actx.currentTime - audio.runStart));
+  return (performance.now() / 1000 - liveStart) % DURATION;
+}
+playBtn.onclick = () => { startAudioRun(); document.getElementById('start').remove(); };
+document.getElementById('replay').onclick = () => startAudioRun();
+document.getElementById('mute').onclick = e => {
+  muted = !muted; e.target.textContent = muted ? 'Sound: off' : 'Sound: on';
+  if (audio) audio.master.gain.setTargetAtTime(muted ? 0 : 1, audio.actx.currentTime, 0.05);
+};
+renderer.setAnimationLoop(() => { if (!exporting) renderAt(liveT()); });
+
+// ---------- export helpers (server.py + ffmpeg) ----------
+function encodeWav(buf) {
+  const ch = buf.numberOfChannels, len = buf.length, sr = buf.sampleRate;
+  const ab = new ArrayBuffer(44 + len * ch * 2), v = new DataView(ab);
+  const ws = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  ws(0, 'RIFF'); v.setUint32(4, 36 + len * ch * 2, true); ws(8, 'WAVE'); ws(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, ch, true); v.setUint32(24, sr, true);
+  v.setUint32(28, sr * ch * 2, true); v.setUint16(32, ch * 2, true); v.setUint16(34, 16, true);
+  ws(36, 'data'); v.setUint32(40, len * ch * 2, true);
+  const data = [...Array(ch)].map((_, c) => buf.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < len; i++) for (let c = 0; c < ch; c++) { const x = clamp(data[c][i], -1, 1); v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true); o += 2; }
+  return new Blob([ab], { type: 'audio/wav' });
+}
+window.SIMINFO = { relX: REL.x, relY: REL.y, relPhiDeg: REL.phi * 180 / Math.PI, releaseTime: REL.t, releaseSpeed: REL.v, releaseAngle: Math.atan2(REL.vy, REL.vx) * 180 / Math.PI, wallAt: XW, hitTime: TH, freezeAt: T_FREEZE };
+window.renderAt = t => { exporting = true; renderAt(t); };
+window.resumeLive = () => { exporting = false; };
+window.renderThumb = () => {
+  exporting = true;
+  renderAt(T_FREEZE + 0.8);
+  const ang = 0.15;
+  camera.position.set(REL.x - 2 + Math.sin(ang) * 11, REL.y - 2, Math.cos(ang) * 11);
+  camera.lookAt(REL.x - 3, REL.y - 0.5, 0);
+  ctx.clearRect(0, 0, W, H);
+  const g = ctx.createLinearGradient(0, 0, W * 0.7, 0); g.addColorStop(0, 'rgba(0,0,0,.65)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic'; ctx.shadowColor = 'rgba(0,0,0,.7)'; ctx.shadowBlur = 24;
+  ctx.font = `900 190px ${FONT}`; ctx.fillStyle = AMBER; ctx.fillText('1.5 SEC', 70, 330);
+  ctx.font = `900 92px ${FONT}`; ctx.fillStyle = '#fff'; ctx.fillText('TO SMASH A', 76, 450); ctx.fillText('CASTLE WALL', 76, 550);
+  ctx.shadowBlur = 0;
+  hudTex.needsUpdate = true;
+  renderer.clear(); renderer.render(scene, camera); renderer.clearDepth(); renderer.render(hud, hudCam);
+};
+window.exportState = { done: false, frame: 0, total: 0, error: null };
+window.exportVideo = async (fps = FPS, from = 0) => {
+  exporting = true;
+  const st = window.exportState;
+  Object.assign(st, { done: false, frame: from, error: null });
+  try {
+    const total = Math.round(DURATION * fps); st.total = total;
+    for (let i = from; i < total; i++) {
+      renderAt(i / fps);
+      const r = await fetch('/frame/' + i, { method: 'POST', body: renderer.domElement.toDataURL('image/jpeg', 0.9) });
+      if (!r.ok) throw new Error('frame upload failed: ' + r.status);
+      st.frame = i + 1;
+    }
+    const octx = new OfflineAudioContext(2, Math.round(48000 * DURATION), 48000);
+    buildSoundtrack(octx, octx.destination, 0, voBuffers);
+    const buf = await octx.startRendering();
+    const r = await fetch('/audio', { method: 'POST', body: encodeWav(buf) });
+    if (!r.ok) throw new Error('audio upload failed: ' + r.status);
+    st.done = true;
+  } catch (e) { st.error = String(e); }
+  exporting = false;
+};
+</script>
+</body>
+</html>

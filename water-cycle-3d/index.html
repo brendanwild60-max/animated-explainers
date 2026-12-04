@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Water Cycle: Three.js explainer</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#9fd3e8;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  canvas{display:block}
+  #cap{position:fixed;left:50%;bottom:7%;transform:translateX(-50%);text-align:center;color:#fff;pointer-events:none;width:min(90vw,820px);transition:opacity .45s,transform .45s}
+  #cap.hide{opacity:0;transform:translate(-50%,14px)}
+  #step{font-size:14px;letter-spacing:.25em;text-transform:uppercase;opacity:.9;margin-bottom:6px;min-height:1em;text-shadow:0 1px 6px rgba(0,40,70,.5)}
+  #title{font-size:clamp(28px,4.8vw,56px);font-weight:800;text-shadow:0 2px 14px rgba(0,40,70,.5)}
+  #body{font-size:clamp(15px,2vw,22px);margin-top:6px;text-shadow:0 1px 8px rgba(0,40,70,.6)}
+  #bar{position:fixed;left:0;bottom:0;height:4px;background:#fff;opacity:.8;width:0}
+  #ui{position:fixed;top:16px;right:16px;display:flex;gap:8px}
+  button{font:inherit;border:0;border-radius:999px;padding:8px 16px;background:rgba(255,255,255,.88);color:#134;cursor:pointer;font-weight:600}
+  button:hover{background:#fff}
+  #start{position:fixed;inset:0;display:grid;place-items:center;background:rgba(10,40,60,.35)}
+  #start button{font-size:20px;padding:14px 30px;box-shadow:0 6px 24px rgba(0,0,0,.25)}
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="cap"><div id="step"></div><div id="title"></div><div id="body"></div></div>
+<div id="bar"></div>
+<div id="ui"><button id="mute">Sound: on</button><button id="replay">Replay</button></div>
+<div id="start"><button id="play">▶ Play with sound</button></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const DURATION = 24; // seconds per loop
+
+// ---------- helpers ----------
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const smooth = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const frac = x => x - Math.floor(x);
+const hash = (x, y, z) => frac(Math.sin(x * 12.9898 + y * 78.233 + z * 37.719) * 43758.5453);
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, flatShading: true, roughness: 0.9, ...o });
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+const SKY = new THREE.Color('#9fd3e8');
+scene.background = SKY;
+scene.fog = new THREE.Fog(SKY, 70, 150);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 400);
+
+scene.add(new THREE.HemisphereLight('#ffffff', '#5a7d6a', 1.2));
+const sunLight = new THREE.DirectionalLight('#fff1d0', 2.4);
+sunLight.position.set(-25, 30, 15);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+Object.assign(sunLight.shadow.camera, { left: -32, right: 32, top: 32, bottom: -32, near: 1, far: 120 });
+sunLight.shadow.camera.updateProjectionMatrix();
+scene.add(sunLight);
+
+// ---------- sun ----------
+const sun = new THREE.Mesh(new THREE.IcosahedronGeometry(3.2, 0), mat('#ffd23f', { emissive: '#ffb000', emissiveIntensity: 0.9 }));
+sun.position.set(-34, 26, -30);
+scene.add(sun);
+const halo = new THREE.Mesh(new THREE.IcosahedronGeometry(4.6, 0), new THREE.MeshBasicMaterial({ color: '#fff3a0', transparent: true, opacity: 0.25 }));
+sun.add(halo);
+
+// ---------- ocean ----------
+const oceanGeo = new THREE.PlaneGeometry(180, 180, 64, 64);
+oceanGeo.rotateX(-Math.PI / 2);
+const oceanBase = oceanGeo.attributes.position.array.slice();
+const ocean = new THREE.Mesh(oceanGeo, mat('#2a8fc4', { roughness: 0.35, metalness: 0.1 }));
+ocean.receiveShadow = true;
+scene.add(ocean);
+function updateOcean(time) {
+  const p = oceanGeo.attributes.position.array;
+  for (let i = 0; i < p.length; i += 3) {
+    const x = oceanBase[i], z = oceanBase[i + 2];
+    p[i + 1] = Math.sin(x * 0.25 + time * 1.2) * 0.25 + Math.cos(z * 0.3 + time * 0.9) * 0.2;
+  }
+  oceanGeo.attributes.position.needsUpdate = true;
+  oceanGeo.computeVertexNormals();
+}
+
+// ---------- island ----------
+const GROUND = 0.95;
+const sand = new THREE.Mesh(new THREE.CylinderGeometry(10, 11.5, 1.6, 10), mat('#e3c98a'));
+sand.position.set(8, -0.05, 0);
+sand.receiveShadow = true;
+scene.add(sand);
+const grass = new THREE.Mesh(new THREE.CylinderGeometry(9, 9.6, 0.3, 10), mat('#6fb35a'));
+grass.position.set(8, 0.8, 0);
+grass.receiveShadow = true;
+scene.add(grass);
+
+function makeMountain(r, h, x, z) {
+  let g = new THREE.ConeGeometry(r, h, 8, 4);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const vx = p.getX(i), vy = p.getY(i), vz = p.getZ(i);
+    if (vy > -h / 2 + 0.01 && vy < h / 2 - 0.01) {
+      const k = [Math.round(vx * 100), Math.round(vy * 100), Math.round(vz * 100)];
+      p.setX(i, vx + (hash(...k) - 0.5) * r * 0.25);
+      p.setZ(i, vz + (hash(k[2], k[0], k[1]) - 0.5) * r * 0.25);
+      p.setY(i, vy + (hash(k[1], k[2], k[0]) - 0.5) * h * 0.08);
+    }
+  }
+  g = g.toNonIndexed();
+  g.computeVertexNormals();
+  const pos = g.attributes.position, colors = [];
+  const rock = new THREE.Color('#7f866f'), rock2 = new THREE.Color('#9a9b88'), snow = new THREE.Color('#ffffff');
+  for (let i = 0; i < pos.count; i += 3) {
+    const cy = (pos.getY(i) + pos.getY(i + 1) + pos.getY(i + 2)) / 3;
+    const c = cy > h * 0.22 ? snow : (hash(i, 1, 2) > 0.5 ? rock : rock2);
+    for (let k = 0; k < 3; k++) colors.push(c.r, c.g, c.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const m = new THREE.Mesh(g, mat('#ffffff', { vertexColors: true }));
+  m.position.set(x, GROUND + h / 2, z);
+  m.castShadow = m.receiveShadow = true;
+  scene.add(m);
+}
+makeMountain(6, 10, 11, -3);
+makeMountain(3.5, 7, 16.5, 2);
+
+// ---------- river ----------
+const riverCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(7.4, GROUND + 0.02, 1.4),
+  new THREE.Vector3(5, GROUND + 0.02, 3),
+  new THREE.Vector3(2, GROUND + 0.02, 3.3),
+  new THREE.Vector3(-0.8, GROUND - 0.1, 4.6),
+  new THREE.Vector3(-3.5, 0.2, 5.6),
+]);
+const river = new THREE.Mesh(new THREE.TubeGeometry(riverCurve, 40, 0.32, 5), mat('#3aa6dd', { roughness: 0.3 }));
+river.scale.y = 1;
+river.receiveShadow = true;
+scene.add(river);
+
+// ---------- trees ----------
+const trunkGeo = new THREE.CylinderGeometry(0.12, 0.16, 0.6, 5);
+const leafGeo = new THREE.ConeGeometry(0.65, 1.5, 6);
+const trunkMat = mat('#7a5230'), leafMat = mat('#3f8f4a'), leafMat2 = mat('#57a54f');
+const riverPts = riverCurve.getPoints(30);
+let placed = 0;
+for (let tries = 0; tries < 400 && placed < 22; tries++) {
+  const x = 8 + (rand() - 0.5) * 17, z = (rand() - 0.5) * 17;
+  if (Math.hypot(x - 8, z) > 8.3) continue;
+  if (Math.hypot(x - 11, z + 3) < 6.6 || Math.hypot(x - 16.5, z - 2) < 4) continue;
+  if (riverPts.some(p => Math.hypot(p.x - x, p.z - z) < 1.2)) continue;
+  const s = 0.8 + rand() * 0.6;
+  const tree = new THREE.Group();
+  const trunk = new THREE.Mesh(trunkGeo, trunkMat); trunk.position.y = 0.3;
+  const leaf = new THREE.Mesh(leafGeo, rand() > 0.5 ? leafMat : leafMat2); leaf.position.y = 1.3;
+  trunk.castShadow = leaf.castShadow = true;
+  tree.add(trunk, leaf);
+  tree.position.set(x, GROUND, z);
+  tree.scale.setScalar(s);
+  tree.rotation.y = rand() * Math.PI;
+  scene.add(tree);
+  placed++;
+}
+
+// ---------- vapor ----------
+const dummy = new THREE.Object3D();
+const VAPOR = 110;
+const vapor = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.22, 0),
+  mat('#ffffff', { transparent: true, opacity: 0.85, emissive: '#cfefff', emissiveIntensity: 0.4 }), VAPOR);
+const vaporData = Array.from({ length: VAPOR }, () => ({
+  x: -22 + rand() * 20, z: -8 + rand() * 18, speed: 0.12 + rand() * 0.15, off: rand(), size: 0.6 + rand() * 0.8,
+}));
+scene.add(vapor);
+
+// ---------- clouds ----------
+const cloudMat = mat('#ffffff', { roughness: 1 });
+const white = new THREE.Color('#ffffff'), storm = new THREE.Color('#77879a');
+const puffGeo = new THREE.IcosahedronGeometry(1, 1);
+const clouds = [
+  { base: new THREE.Vector3(-11, 13, -2.5) },
+  { base: new THREE.Vector3(-6, 14.5, 2.5) },
+  { base: new THREE.Vector3(-15, 12.5, 4) },
+].map(c => {
+  c.group = new THREE.Group();
+  for (let i = 0; i < 8; i++) {
+    const puff = new THREE.Mesh(puffGeo, cloudMat);
+    puff.position.set((rand() - 0.5) * 5, (rand() - 0.5) * 1.1, (rand() - 0.5) * 2.8);
+    puff.scale.setScalar(1.1 + rand() * 1.1);
+    puff.castShadow = true;
+    c.group.add(puff);
+  }
+  scene.add(c.group);
+  return c;
+});
+const DRIFT = 20;
+
+// ---------- rain ----------
+const RAIN = 500;
+const rain = new THREE.InstancedMesh(new THREE.BoxGeometry(0.05, 0.75, 0.05), mat('#d8ecff', { emissive: '#9cc9ff', emissiveIntensity: 0.3 }), RAIN);
+const rainData = Array.from({ length: RAIN }, (_, i) => ({
+  c: i % 3, ox: (rand() - 0.5) * 6, oz: (rand() - 0.5) * 3.2, speed: 0.9 + rand() * 0.4, off: rand(),
+}));
+scene.add(rain);
+
+// ---------- river flow ----------
+const FLOW = 50;
+const flow = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.2, 0), mat('#bfe6ff', { emissive: '#5fb7ee', emissiveIntensity: 0.5 }), FLOW);
+scene.add(flow);
+const tmpV = new THREE.Vector3();
+
+// ---------- camera path ----------
+const keys = [
+  { t: 0,  p: [-34, 24, 40], l: [4, 5, 0] },
+  { t: 4,  p: [-24, 7, 20],  l: [-10, 4, 2] },
+  { t: 9,  p: [-16, 9, 27],  l: [-8, 11, 1] },
+  { t: 14, p: [26, 11, 25],  l: [10, 7, -1] },
+  { t: 19, p: [9, 7, 19],    l: [3, 1.5, 3] },
+  { t: 24, p: [-34, 24, 40], l: [4, 5, 0] },
+].map(k => ({ t: k.t, p: new THREE.Vector3(...k.p), l: new THREE.Vector3(...k.l) }));
+const look = new THREE.Vector3();
+function updateCamera(t) {
+  let i = 0;
+  while (i < keys.length - 2 && t >= keys[i + 1].t) i++;
+  const a = keys[i], b = keys[i + 1];
+  const u = smooth(a.t, b.t, t);
+  camera.position.lerpVectors(a.p, b.p, u);
+  look.lerpVectors(a.l, b.l, u);
+  camera.lookAt(look);
+}
+
+// ---------- captions ----------
+const sections = [
+  { t: 0,  step: '',       title: 'The Water Cycle', body: 'How the same water keeps moving around our planet' },
+  { t: 4,  step: 'Step 1', title: 'Evaporation',     body: 'The sun warms the ocean, and water rises as invisible vapor' },
+  { t: 9,  step: 'Step 2', title: 'Condensation',    body: 'High up, the vapor cools into tiny droplets that form clouds' },
+  { t: 14, step: 'Step 3', title: 'Precipitation',   body: 'The clouds grow heavy, and the water falls back down as rain' },
+  { t: 19, step: 'Step 4', title: 'Collection',      body: 'Rivers carry the water back to the sea, and the cycle begins again' },
+];
+const capEl = document.getElementById('cap');
+let section = -1, capTimer;
+function showSection(i) {
+  section = i;
+  capEl.classList.add('hide');
+  clearTimeout(capTimer);
+  capTimer = setTimeout(() => {
+    const s = sections[i];
+    document.getElementById('step').textContent = s.step;
+    document.getElementById('title').textContent = s.title;
+    document.getElementById('body').textContent = s.body;
+    capEl.classList.remove('hide');
+  }, 380);
+  chime(i);
+}
+
+// ---------- sound (Web Audio, all generated in code) ----------
+let audio = null, muted = false;
+function initAudio() {
+  if (audio) { audio.ctx.resume(); return; }
+  const ctx = new AudioContext();
+  const master = ctx.createGain(); master.gain.value = 0.9; master.connect(ctx.destination);
+  const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const noise = () => { const s = ctx.createBufferSource(); s.buffer = buf; s.loop = true; s.start(); return s; };
+  const chain = (type, freq, q = 0.7) => {
+    const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q;
+    const g = ctx.createGain(); g.gain.value = 0;
+    noise().connect(f).connect(g).connect(master);
+    return g;
+  };
+  audio = {
+    ctx, master,
+    ocean: chain('lowpass', 450),
+    vapor: chain('bandpass', 1400, 1.5),
+    wind: chain('bandpass', 380, 0.9),
+    rain: chain('highpass', 2600),
+  };
+}
+function chime(i) {
+  if (!audio || muted) return;
+  const { ctx, master } = audio;
+  const base = [392, 523.25, 587.33, 659.25, 783.99][i];
+  [1, 1.5, 2].forEach((m, k) => {
+    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = base * m;
+    const g = ctx.createGain(); const t0 = ctx.currentTime + 0.35 + k * 0.08;
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(0.14 / (k + 1), t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.8);
+    o.connect(g).connect(master); o.start(t0); o.stop(t0 + 1.9);
+  });
+}
+function setLevel(node, v) { node.gain.setTargetAtTime(v, audio.ctx.currentTime, 0.12); }
+
+// ---------- controls ----------
+const clock = new THREE.Clock();
+let startAt = 0;
+function restart() { startAt = clock.getElapsedTime(); section = -1; }
+document.getElementById('play').onclick = () => {
+  initAudio(); restart();
+  document.getElementById('start').remove();
+};
+document.getElementById('replay').onclick = () => { initAudio(); restart(); };
+document.getElementById('mute').onclick = e => {
+  muted = !muted;
+  e.target.textContent = muted ? 'Sound: off' : 'Sound: on';
+  if (audio) audio.master.gain.setTargetAtTime(muted ? 0 : 0.9, audio.ctx.currentTime, 0.05);
+};
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+// ?t=12 jumps to a moment (handy for previews)
+const jump = parseFloat(new URLSearchParams(location.search).get('t'));
+if (!isNaN(jump)) startAt = -jump;
+
+// ---------- main loop ----------
+renderer.setAnimationLoop(() => {
+  const time = clock.getElapsedTime();
+  const t = ((time - startAt) % DURATION + DURATION) % DURATION;
+
+  // phase amounts
+  const vaporAmt = smooth(4, 5.5, t) * (1 - smooth(11, 13, t));
+  const cloudAmt = smooth(8.5, 12, t) * (1 - smooth(19.5, 23, t));
+  const stormAmt = smooth(13, 15.5, t) * (1 - smooth(19, 22, t));
+  const rainAmt  = smooth(14, 15, t) * (1 - smooth(19, 20.5, t));
+  const flowAmt  = smooth(16, 18, t) * (1 - smooth(22.5, 24, t));
+  const drift = smooth(9.5, 15, t) * DRIFT;
+
+  const idx = sections.reduce((acc, s, i) => (t >= s.t ? i : acc), 0);
+  if (idx !== section) showSection(idx);
+  document.getElementById('bar').style.width = (t / DURATION * 100) + '%';
+
+  updateOcean(time);
+  updateCamera(t);
+
+  // sun pulses while heating the ocean
+  sun.rotation.y = time * 0.2; sun.rotation.x = time * 0.13;
+  const pulse = 1 + vaporAmt * (0.12 + 0.08 * Math.sin(time * 4));
+  sun.scale.setScalar(pulse);
+  halo.material.opacity = 0.2 + vaporAmt * 0.25;
+
+  // vapor rising
+  vaporData.forEach((v, i) => {
+    const f = frac(time * v.speed + v.off);
+    dummy.position.set(v.x + Math.sin(time * 1.3 + v.off * 20) * 0.4, 0.3 + f * 13, v.z);
+    dummy.scale.setScalar(vaporAmt * Math.sin(f * Math.PI) * v.size + 1e-4);
+    dummy.rotation.set(time, time * 0.7, 0);
+    dummy.updateMatrix();
+    vapor.setMatrixAt(i, dummy.matrix);
+  });
+  vapor.instanceMatrix.needsUpdate = true;
+
+  // clouds form, drift toward the mountains, darken
+  cloudMat.color.copy(white).lerp(storm, stormAmt);
+  clouds.forEach((c, i) => {
+    c.group.position.set(c.base.x + drift, c.base.y + Math.sin(time * 0.6 + i) * 0.25, c.base.z);
+    c.group.scale.setScalar(cloudAmt * (1 + stormAmt * 0.15) + 1e-4);
+    c.group.visible = cloudAmt > 0.001;
+  });
+
+  // rain falls from each cloud to the ground
+  rainData.forEach((r, i) => {
+    const c = clouds[r.c].group.position;
+    const top = c.y - 0.8, f = frac(time * r.speed + r.off);
+    dummy.position.set(c.x + r.ox, top - f * (top - GROUND), c.z + r.oz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.setScalar(rainAmt + 1e-4);
+    dummy.updateMatrix();
+    rain.setMatrixAt(i, dummy.matrix);
+  });
+  rain.instanceMatrix.needsUpdate = true;
+
+  // water flows down the river back to the sea
+  for (let i = 0; i < FLOW; i++) {
+    const u = frac(i / FLOW + time * 0.12);
+    riverCurve.getPointAt(u, tmpV);
+    dummy.position.set(tmpV.x, tmpV.y + 0.25, tmpV.z);
+    dummy.scale.setScalar(flowAmt * Math.sin(u * Math.PI) * 1.2 + 1e-4);
+    dummy.rotation.set(time * 2, i, 0);
+    dummy.updateMatrix();
+    flow.setMatrixAt(i, dummy.matrix);
+  }
+  flow.instanceMatrix.needsUpdate = true;
+
+  // ambient sound follows the story
+  if (audio) {
+    setLevel(audio.ocean, 0.16 + 0.07 * Math.sin(time * 0.9));
+    setLevel(audio.vapor, vaporAmt * 0.05);
+    setLevel(audio.wind, cloudAmt * 0.12 + stormAmt * 0.1);
+    setLevel(audio.rain, rainAmt * 0.28 + flowAmt * 0.04);
+  }
+
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
